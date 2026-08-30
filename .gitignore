@@ -16,3 +16,4 @@ Superluminal/
 build-dp/
 .emcc-tmp/
 bindings/wasm/dist/
+AGENTS.md

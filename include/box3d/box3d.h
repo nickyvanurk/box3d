@@ -95,6 +95,7 @@ B3_API b3TreeStats b3World_OverlapShape( b3WorldId worldId, b3Pos origin, const 
 
 /// Cast a ray into the world to collect shapes in the path of the ray.
 /// Your callback function controls whether you get the closest point, any point, or n-points.
+/// Ignores back-side collision on meshes and height-fields.
 /// @note The callback function may receive shapes in any order
 /// @param worldId The world to cast the ray against
 /// @param origin The start point of the ray
@@ -107,12 +108,13 @@ B3_API b3TreeStats b3World_CastRay( b3WorldId worldId, b3Pos origin, b3Vec3 tran
 									b3CastResultFcn* fcn, void* context );
 
 /// Cast a ray into the world to collect the closest hit. This is a convenience function. Ignores initial overlap.
-/// This is less general than b3World_CastRay() and does not allow for custom filtering.
+/// This is less general than b3World_CastRay() and does not allow for custom filtering. Ignores back-side collision
+/// on meshes and height-fields.
 B3_API b3RayResult b3World_CastRayClosest( b3WorldId worldId, b3Pos origin, b3Vec3 translation, b3QueryFilter filter );
 
 /// Cast a shape through the world. Similar to a cast ray except that a shape is cast instead of a point.
 /// The proxy points are relative to the origin and the hit points come back as world positions, so the
-/// cast stays precise far from the world origin.
+/// cast stays precise far from the world origin. Ignores back-side collision on meshes and height-fields.
 ///	@see b3World_CastRay
 B3_API b3TreeStats b3World_CastShape( b3WorldId worldId, b3Pos origin, const b3ShapeProxy* proxy, b3Vec3 translation,
 									  b3QueryFilter filter, b3CastResultFcn* fcn, void* context );
@@ -129,7 +131,7 @@ B3_API b3TreeStats b3World_CastShapeAll( b3WorldId worldId, b3Pos origin, const 
 
 /// Cast a capsule mover through the world. This is a special shape cast that handles sliding along other shapes while reducing
 /// clipping. This is not a good source of information about what the mover is touching. Instead use the planes returned by
-/// b3World_CollideMover.
+/// b3World_CollideMover. Ignores back-side collision on meshes and height-fields.
 /// @param worldId World to cast the mover against
 /// @param origin World position the mover capsule is relative to
 /// @param mover Capsule mover, relative to the origin
@@ -143,6 +145,7 @@ B3_API float b3World_CastMover( b3WorldId worldId, b3Pos origin, const b3Capsule
 
 /// Collide a capsule mover with the world, gathering collision planes that can be fed to b3SolvePlanes. Useful for
 /// kinematic character movement. The mover and the returned planes are relative to the origin.
+/// Ignores back-side collision on meshes and height-fields.
 B3_API void b3World_CollideMover( b3WorldId worldId, b3Pos origin, const b3Capsule* mover, b3QueryFilter filter,
 								  b3PlaneResultFcn* fcn, void* context );
 
@@ -813,14 +816,25 @@ B3_API int b3Body_GetContactData( b3BodyId bodyId, b3ContactData* contactData, i
 /// If there are no shapes attached then the returned AABB is empty and centered on the body origin.
 B3_API b3AABB b3Body_ComputeAABB( b3BodyId bodyId );
 
+/// The minimum distance from any shape to the shape centroid.
+B3_API float b3Body_GetMinExtent( b3BodyId bodyId );
+
+/// The maximum extent vector from any point on the body shapes to the center of mass.
+B3_API b3Vec3 b3Body_GetMaxExtent( b3BodyId bodyId );
+
+/// The maximum extent vector from any point on the body shapes to the body origin. Conservative.
+B3_API b3Vec3 b3Body_GetMaxExtentOrigin( b3BodyId bodyId );
+
 /// Get the closest point on a body to a world target.
 B3_API float b3Body_GetClosestPoint( b3BodyId bodyId, b3Vec3* result, b3Vec3 target );
 
 /// Cast a ray at a specific body using a specified body transform.
+/// Ignores back-side collision on meshes and height-fields.
 B3_API b3BodyCastResult b3Body_CastRay( b3BodyId bodyId, b3Pos origin, b3Vec3 translation, b3QueryFilter filter,
 										float maxFraction, b3WorldTransform bodyTransform );
 
 /// Cast a shape at a specific body using a specified body transform.
+/// Ignores back-side collision on meshes and height-fields.
 B3_API b3BodyCastResult b3Body_CastShape( b3BodyId bodyId, b3Pos origin, const b3ShapeProxy* proxy, b3Vec3 translation,
 										  b3QueryFilter filter, float maxFraction, bool canEncroach,
 										  b3WorldTransform bodyTransform );
@@ -830,8 +844,16 @@ B3_API bool b3Body_OverlapShape( b3BodyId bodyId, b3Pos origin, const b3ShapePro
 								 b3WorldTransform bodyTransform );
 
 /// Collide a character mover with a specific body using a specified body transform.
+/// Only considers convex shapes on the body.
 B3_API int b3Body_CollideMover( b3BodyId bodyId, b3BodyPlaneResult* bodyPlanes, int planeCapacity, b3Pos origin,
 								const b3Capsule* mover, b3QueryFilter filter, b3WorldTransform bodyTransform );
+
+/// Perform a time of impact between a character mover and a body using specified sweep transforms. 
+/// Initial overlap of any shape on the body is ignored. A non-overlapped shape can still be hit.
+/// Only considers convex shapes on the body.
+B3_API b3BodyTOIResult b3Body_TimeOfImpactMover( b3BodyId bodyId, b3Pos origin, const b3Capsule* mover, b3Vec3 moverTranslation,
+												 b3QueryFilter filter, b3WorldTransform bodyTransform1,
+												 b3WorldTransform bodyTransform2 );
 
 /** @} */ // body
 
@@ -840,7 +862,7 @@ B3_API int b3Body_CollideMover( b3BodyId bodyId, b3BodyPlaneResult* bodyPlanes, 
  * Functions to create, destroy, and access.
  * Shapes bind raw geometry to bodies and hold material properties including friction and restitution.
  * You may add multiple shapes to a single body. There are no hard limits on shape count per body.
- * 
+ *
  * When you create a shape on a body the center of mass moves. This can lead to the body linear velocity
  * changing if the angular velocity is non-zero.
  * @{
@@ -1145,6 +1167,9 @@ B3_API void* b3Joint_GetUserData( b3JointId jointId );
 
 /// Wake the bodies connect to this joint
 B3_API void b3Joint_WakeBodies( b3JointId jointId );
+
+/// Is the joint awake? If true then an attached body is awake.
+B3_API bool b3Joint_IsAwake( b3JointId jointId );
 
 /// Get the current constraint force for this joint
 B3_API b3Vec3 b3Joint_GetConstraintForce( b3JointId jointId );
@@ -1622,7 +1647,9 @@ B3_API void b3SphericalJoint_EnableMotor( b3JointId jointId, bool enableMotor );
 /// Is the spherical joint motor enabled?
 B3_API bool b3SphericalJoint_IsMotorEnabled( b3JointId jointId );
 
-/// Set the spherical joint motor velocity in radians per second
+/// Set the spherical joint motor velocity in radians per second. This is the relative angular
+/// velocity between the two bodies in world space.
+/// motorVelocity = angularVelocityB - angularVelocityA
 B3_API void b3SphericalJoint_SetMotorVelocity( b3JointId jointId, b3Vec3 motorVelocity );
 
 /// Get the spherical joint motor velocity in radians per second
