@@ -96,7 +96,9 @@ B3_API float b3GetStallThreshold( void );
 #define B3_MIN_CONSTRAINT_AXIS ( 1.0e-4f )
 
 /// @warning modifying this can have a significant impact on performance and stability
+#ifndef B3_SPECULATIVE_DISTANCE
 #define B3_SPECULATIVE_DISTANCE ( 4.0f * B3_LINEAR_SLOP )
+#endif
 
 /// The rest offset is used for mesh contact to reduce ghost collisions and assist with CCD.
 /// The rest offset adjusts the contact point separation value, making the solver push the shapes
@@ -124,7 +126,14 @@ B3_API float b3GetStallThreshold( void );
 #define B3_TIME_TO_SLEEP 0.5f
 
 /// The maximum number of contact points between two touching shapes.
+/// The default and minimum is 4 and this case uses a fast approximate hull to reduce the
+/// point count. A larger value builds a 2D convex hull of the candidate points and then
+/// simplifies it to the target by dropping the vertices that contribute the least area.
+/// Useful for testing, but I don't recommend shipping with it adjusted.
+/// WARNING: if you change this you risk breaking ABI and a corrupted runtime.
+#ifndef B3_MAX_MANIFOLD_POINTS
 #define B3_MAX_MANIFOLD_POINTS 4
+#endif
 
 /// The number of iterations for gyroscopic torques.
 #ifndef B3_GYROSCOPIC_ITERATIONS
