@@ -65,7 +65,7 @@ typedef void b3MovedBoundsFcn( int bodyIndex, b3AABB bounds, void* context );
 /// Visit every broad-phase proxy created, moved or enlarged since the broad-phase last made pairs (the start of
 /// the last step), in the broad-phase's own deterministic order, with the fat bounds it has now. This is all
 /// space a query may find occupied that it found empty before, as long as every static shape is made with
-/// `b3ShapeDef::invokeContactCreation` (the default): the broad-phase does not buffer a static proxy otherwise.
+/// `b3ShapeDef::invokeContactCreation` (the default): the broad-phase does not mark a static proxy otherwise.
 B3_API void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* context );
 
 /// While set, a step leaves the forces applied to each body in place, so one tick can be several

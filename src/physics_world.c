@@ -175,11 +175,11 @@ static void b3CreateWorkerContexts( b3World* world )
 	{
 		world->taskContexts.data[i].arena = b3CreateArena( 128 * 1024 );
 		b3Array_Reserve( world->taskContexts.data[i].sensorHits, 8 );
+		b3Array_Reserve( world->taskContexts.data[i].pairKeys, 64 );
 		world->taskContexts.data[i].contactStateBitSet = b3CreateBitSet( 1024 );
 		world->taskContexts.data[i].hitEventBitSet = b3CreateBitSet( 1024 );
 		world->taskContexts.data[i].hasHitEvents = false;
 		world->taskContexts.data[i].jointStateBitSet = b3CreateBitSet( 1024 );
-		world->taskContexts.data[i].enlargedSimBitSet = b3CreateBitSet( 256 );
 		world->taskContexts.data[i].awakeIslandBitSet = b3CreateBitSet( 256 );
 		world->taskContexts.data[i].splitIslandId = B3_NULL_INDEX;
 
@@ -193,10 +193,10 @@ static void b3DestroyWorkerContexts( b3World* world )
 	{
 		b3DestroyArena( &world->taskContexts.data[i].arena );
 		b3Array_Destroy( world->taskContexts.data[i].sensorHits );
+		b3Array_Destroy( world->taskContexts.data[i].pairKeys );
 		b3DestroyBitSet( &world->taskContexts.data[i].contactStateBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].hitEventBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].jointStateBitSet );
-		b3DestroyBitSet( &world->taskContexts.data[i].enlargedSimBitSet );
 		b3DestroyBitSet( &world->taskContexts.data[i].awakeIslandBitSet );
 
 		b3DestroyBitSet( &world->sensorTaskContexts.data[i].eventBits );
@@ -1218,7 +1218,7 @@ void b3World_Step( b3WorldId worldId, float timeStep, int subStepCount )
 		world->finishTaskFcn( world->userTreeTask, world->userTaskContext );
 		world->userTreeTask = NULL;
 		world->activeTaskCount -= 1;
-		b3ValidateNoEnlarged( &world->broadPhase );
+		b3ValidateNoMoved( &world->broadPhase );
 	}
 
 	// Update sensors
@@ -1832,15 +1832,24 @@ void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* c
 		return;
 	}
 
-	b3BroadPhase* bp = &world->broadPhase;
-	for ( int i = 0; i < bp->moveArray.count; ++i )
+	b3Stack* alloc = &world->stack;
+	for ( int type = 0; type < b3_bodyTypeCount; ++type )
 	{
-		int proxyKey = bp->moveArray.data[i];
-		b3DynamicTree* tree = bp->trees + B3_PROXY_TYPE( proxyKey );
-		int proxyId = B3_PROXY_ID( proxyKey );
-		int shapeId = (int)b3DynamicTree_GetUserData( tree, proxyId );
-		b3Shape* shape = b3Array_Get( world->shapes, shapeId );
-		fcn( shape->bodyId, b3DynamicTree_GetAABB( tree, proxyId ), context );
+		const b3DynamicTree* tree = world->broadPhase.trees + type;
+		if ( b3HasTreeMoved( tree ) == false )
+		{
+			continue;
+		}
+
+		int* proxyIds = b3StackAlloc( alloc, b3DynamicTree_GetProxyCount( tree ) * sizeof( int ), "moved bounds" );
+		int count = b3DynamicTree_GatherMovedProxies( tree, proxyIds );
+		for ( int i = 0; i < count; ++i )
+		{
+			int shapeId = (int)b3DynamicTree_GetUserData( tree, proxyIds[i] );
+			b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+			fcn( shape->bodyId, b3DynamicTree_GetAABB( tree, proxyIds[i] ), context );
+		}
+		b3StackFree( alloc, proxyIds );
 	}
 }
 
@@ -2518,22 +2527,14 @@ void b3World_DumpMemoryStats( b3WorldId worldId )
 	int staticTreeBytes = b3DynamicTree_GetByteCount( world->broadPhase.trees + b3_staticBody );
 	int kinematicTreeBytes = b3DynamicTree_GetByteCount( world->broadPhase.trees + b3_kinematicBody );
 	int dynamicTreeBytes = b3DynamicTree_GetByteCount( world->broadPhase.trees + b3_dynamicBody );
-	int movedBytes = 0;
-	for ( int i = 0; i < b3_bodyTypeCount; ++i )
-	{
-		movedBytes += b3GetBitSetBytes( &world->broadPhase.movedProxies[i] );
-	}
-	int moveArrayBytes = b3Array_ByteCount( world->broadPhase.moveArray );
 	b3HashSet* pairSet = &world->broadPhase.pairSet;
 	int pairSetBytes = b3GetHashSetBytes( pairSet );
-	total += (uint64_t)staticTreeBytes + kinematicTreeBytes + dynamicTreeBytes + movedBytes + moveArrayBytes + pairSetBytes;
+	total += (uint64_t)staticTreeBytes + kinematicTreeBytes + dynamicTreeBytes + pairSetBytes;
 
 	b3Log( "broad-phase" );
 	b3Log( "static tree: %d", staticTreeBytes );
 	b3Log( "kinematic tree: %d", kinematicTreeBytes );
 	b3Log( "dynamic tree: %d", dynamicTreeBytes );
-	b3Log( "movedProxies: %d", movedBytes );
-	b3Log( "moveArray: %d", moveArrayBytes );
 	b3Log( "pairSet: %d (%d, %d)", pairSetBytes, pairSet->count, pairSet->capacity );
 
 	// Manifold block allocators, one per manifold point count
@@ -2611,10 +2612,10 @@ void b3World_DumpMemoryStats( b3WorldId worldId )
 	{
 		b3TaskContext* taskContext = world->taskContexts.data + i;
 		taskContextBytes += b3Array_ByteCount( taskContext->sensorHits );
+		taskContextBytes += b3Array_ByteCount( taskContext->pairKeys );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->contactStateBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->jointStateBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->hitEventBitSet );
-		taskContextBytes += b3GetBitSetBytes( &taskContext->enlargedSimBitSet );
 		taskContextBytes += b3GetBitSetBytes( &taskContext->awakeIslandBitSet );
 	}
 

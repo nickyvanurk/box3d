@@ -51,9 +51,8 @@ typedef struct b3World b3World;
 #define B3_REC_VERSION_MAJOR 6
 
 // Minor tracks op-stream additions that keep the 48 byte header shape.
-// Minor version 4 added b3Shape_SetMeshMaterial, b3Shape_SetHull, b3Shape_SetMesh
-// The fork's own ops (0xF3 to 0xF5) take no version of their own: the numbers follow upstream.
-#define B3_REC_VERSION_MINOR 4
+// Minor version 6 moved the broad phase to the tree against tree pair traversal
+#define B3_REC_VERSION_MINOR 6
 
 // File header, fixed 48 bytes. Contains the registry locator so the player
 // can load geometry before replaying any ops.

@@ -92,6 +92,7 @@ B3_REC_OP( 0x57, ShapeEnablePreSolveEvents, RET_NONE, ARG( SHAPEID, shape ) ARG(
 B3_REC_OP( 0x58, ShapeEnableHitEvents, RET_NONE, ARG( SHAPEID, shape ) ARG( BOOL, flag ) )
 B3_REC_OP( 0xF4, ShapeSetSurfaceSpin, RET_NONE, ARG( SHAPEID, shape ) ARG( BOOL, enabled ) ARG( VEC3, center ) ARG( VEC3, angularVelocity ) )
 B3_REC_OP( 0xF3, ShapeSetContactAnchor, RET_NONE, ARG( SHAPEID, shape ) ARG( BOOL, enabled ) ARG( VEC3, localPoint ) )
+// The fork's own ops are 0xF3 to 0xF5 and take no version of their own: the numbers follow upstream.
 B3_REC_OP( 0xF5, BodyKeepAwake, RET_NONE, ARG( BODYID, body ) )
 B3_REC_OP( 0x59, ShapeSetSphere, RET_NONE, ARG( SHAPEID, shape ) ARG( SPHERE, sphere ) )
 B3_REC_OP( 0x5A, ShapeSetCapsule, RET_NONE, ARG( SHAPEID, shape ) ARG( CAPSULE, capsule ) )
