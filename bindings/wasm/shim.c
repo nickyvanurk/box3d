@@ -163,9 +163,9 @@ static void ReleaseHull( void* p )
 }
 
 /** Box3D's allocator: its default is `aligned_alloc` with nobody checking. */
-static void* AllocForBox3D( int32_t size, int32_t alignment )
+static void* AllocForBox3D( size_t size, int32_t alignment )
 {
-	void* p = aligned_alloc( (size_t)alignment, (size_t)size );
+	void* p = aligned_alloc( (size_t)alignment, size );
 	if ( p == NULL && size > 0 )
 	{
 		RunOutOfHeap( (double)size );
@@ -173,8 +173,9 @@ static void* AllocForBox3D( int32_t size, int32_t alignment )
 	return p;
 }
 
-static void FreeForBox3D( void* mem )
+static void FreeForBox3D( void* mem, size_t size )
 {
+	(void)size;
 	free( mem );
 }
 
