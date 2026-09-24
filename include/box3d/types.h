@@ -152,6 +152,13 @@ typedef struct b3WorldDef
 	/// speed have restitution applied (will bounce).
 	float restitutionThreshold;
 
+	/// Number of iterations of the restitution solver. More iterations can lead to less box spinning.
+	/// @see B3_MAX_RESTITUTION_ITERATIONS
+	int restitutionIterations;
+
+	/// Enable full contact propagation in the restitution solver. Expensive.
+	bool enableRestitutionPropagation;
+
 	/// Hit event speed threshold, usually in m/s. Collisions above this
 	/// speed can generate hit events if the shape also enables hit events.
 	float hitEventThreshold;
@@ -558,6 +565,7 @@ typedef struct b3Profile
 	float solveImpulses;	   //
 	float integratePositions;  //
 	float relaxImpulses;	   //
+	float restitution;		   //
 	float storeImpulses;	   //
 	float splitIslands;		   //
 	float transforms;		   //
@@ -2660,9 +2668,6 @@ typedef struct b3ManifoldPoint
 	/// The separation of the contact point, negative if penetrating
 	float separation;
 
-	/// Cached separation used for contact recycling
-	float baseSeparation;
-
 	/// The impulse along the manifold normal vector. Since Box3D uses sub-stepping, this is
 	/// result from the final sub-step.
 	float normalImpulse;
@@ -2676,6 +2681,9 @@ typedef struct b3ManifoldPoint
 	/// Relative normal velocity pre-solve. Negative when approaching. The fork
 	/// computes this for every contact, whether or not hit events are enabled.
 	float normalVelocity;
+
+	/// Cached separation used for contact recycling
+	float baseSeparation;
 
 	/// Local point for matching
 	/// Uniquely identifies a contact point between two shapes
@@ -2707,16 +2715,16 @@ typedef struct b3Manifold
 	/// Rolling resistance angular impulse
 	b3Vec3 rollingImpulse;
 
+	/// The number of contact points, will be 0 to 4
+	int pointCount;
+
 	/// The linear impulse this manifold applied to shape B's body over the whole
 	/// step (shape A's received its negative): the normal and friction impulses as
 	/// each substep applied them, plus restitution. What the contact DID, which no
 	/// other field states — `normalImpulse` is only the last substep's accumulator
-	/// and `totalNormalImpulse` counts it once per solver pass.
+	/// and `totalNormalImpulse` leaves friction out. After `pointCount`, where the
+	/// wide solver's loads from `normal` on do not reach.
 	b3Vec3 stepImpulse;
-
-	/// The number of contact points, will be 0 to 4
-	int pointCount;
-
 } b3Manifold;
 
 /// Cached separating axis feature.
