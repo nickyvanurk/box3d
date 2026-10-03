@@ -46,6 +46,15 @@ b3FeaturePair b3FlipPair( b3FeaturePair pair );
 int b3ClipPolygon( b3ClipVertex* out, b3ClipVertex* polygon, int count, b3Plane clipPlane, int edge, b3Plane refPlane );
 
 b3AxisQuery b3ComputeSeparatingAxis( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn );
+b3AxisQuery b3ComputeSeparatingAxisAtWidth( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
+											int simdWidth );
+void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
+							b3Transform transformBtoA, b3SATCache* cache, int simdWidth );
+
+b3AxisQuery b3ComputeSeparatingAxisW4( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
+									   float speculativeDistance );
+b3AxisQuery b3ComputeSeparatingAxisW8( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
+									   float speculativeDistance );
 
 // The convex collide functions with the distance a separated pair still gets
 // manifold points within. The public ones use B3_SPECULATIVE_DISTANCE, or none
@@ -53,7 +62,7 @@ b3AxisQuery b3ComputeSeparatingAxis( const b3HullData* hullA, const b3HullData* 
 // the narrow phase passes more for two dynamic bodies closing on each other
 // (see b3CollideTask).
 b3AxisQuery b3ComputeSeparatingAxisWithin( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
-										   float speculativeDistance );
+										   int simdWidth, float speculativeDistance );
 void b3CollideHullAndSphereWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Sphere* sphereB,
 								   b3Transform transformBtoA, b3SimplexCache* cache, float speculativeDistance );
 void b3CollideCapsulesWithin( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA, const b3Capsule* capsuleB,
@@ -61,7 +70,7 @@ void b3CollideCapsulesWithin( b3LocalManifold* manifold, int capacity, const b3C
 void b3CollideHullAndCapsuleWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Capsule* capsuleB,
 									b3Transform transformBtoA, b3SimplexCache* cache, float speculativeDistance );
 void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-						   b3Transform transformBtoA, b3SATCache* cache, float speculativeDistance );
+						   b3Transform transformBtoA, b3SATCache* cache, int simdWidth, float speculativeDistance );
 void b3CollideSpheresWithin( b3LocalManifold* manifold, int capacity, const b3Sphere* sphereA, const b3Sphere* sphereB,
 							 b3Transform transformBtoA, float speculativeDistance );
 void b3CollideCapsuleAndSphereWithin( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA,

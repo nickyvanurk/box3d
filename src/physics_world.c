@@ -245,6 +245,8 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 
 	memset( world, 0, sizeof( b3World ) );
 
+	world->simdWidth = b3GetSIMDWidth();
+
 	world->worldId = (uint16_t)worldId;
 	world->generation = revision;
 	world->inUse = true;
@@ -2144,6 +2146,17 @@ bool b3World_IsWarmStartingEnabled( b3WorldId worldId )
 {
 	b3World* world = b3GetWorldFromId( worldId );
 	return world->enableWarmStarting;
+}
+
+void b3World_EnableSSE2Fallback( b3WorldId worldId, bool flag )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	world->simdWidth = flag ? 4 : b3GetSIMDWidth();
 }
 
 int b3World_GetAwakeBodyCount( b3WorldId worldId )
