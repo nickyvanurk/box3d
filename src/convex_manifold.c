@@ -208,7 +208,7 @@ static b3SeparatingAxis b3QueryEdgeDirectionHullAndCapsule( const b3HullData* hu
 void b3CollideSpheres( b3LocalManifold* manifold, int capacity, const b3Sphere* sphereA, const b3Sphere* sphereB,
 					   b3Transform transformBtoA )
 {
-	b3CollideSpheresWithin( manifold, capacity, sphereA, sphereB, transformBtoA, 0.0f );
+	b3CollideSpheresWithin( manifold, capacity, sphereA, sphereB, transformBtoA, B3_SPECULATIVE_DISTANCE );
 }
 
 void b3CollideSpheresWithin( b3LocalManifold* manifold, int capacity, const b3Sphere* sphereA, const b3Sphere* sphereB,
@@ -259,7 +259,7 @@ void b3CollideSpheresWithin( b3LocalManifold* manifold, int capacity, const b3Sp
 void b3CollideCapsuleAndSphere( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA, const b3Sphere* sphereB,
 								b3Transform transformBtoA )
 {
-	b3CollideCapsuleAndSphereWithin( manifold, capacity, capsuleA, sphereB, transformBtoA, 0.0f );
+	b3CollideCapsuleAndSphereWithin( manifold, capacity, capsuleA, sphereB, transformBtoA, B3_SPECULATIVE_DISTANCE );
 }
 
 void b3CollideCapsuleAndSphereWithin( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA,
