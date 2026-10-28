@@ -654,6 +654,7 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		b3WorldTransform transformA = bodySimA->transform;
 		b3WorldTransform transformB = bodySimB->transform;
 
+		// This is really just needed for mesh collision to prevent tunneling.
 		bool isFast = ( ( bodySimA->flags | bodySimB->flags ) & b3_isFast ) != 0;
 
 		// Two dynamic bodies of different machines look ahead by the step's relative
