@@ -221,8 +221,7 @@ typedef struct World
 	 * A HANDLE is issued once, in creation order, and never reused. The host
 	 * depends on both halves of that: a handle held across a rebuild must find
 	 * nothing rather than the body that replaced it, and a structure's bodies,
-	 * created together, carry consecutive handles that a ray filter excludes as
-	 * one range (`b3w_cast_ray_filtered`).
+	 * created together, carry consecutive handles.
 	 *
 	 * A SLOT is where a live body's state is kept, and is reused through a free
 	 * list. The table used to be indexed by handle, so it held a row for every
@@ -3267,18 +3266,17 @@ static float OnRayHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float frac
  * `b3World_CastRay`'s callback returns -1 to drop a hit and keep going, which
  * is the difference between "ignore this body" and "stop at this body and
  * report nothing" — the game's tool picks and sensors need to see what is
- * BEHIND the thing they exclude. `exclude` is a body index or -1; `skipLo`/
- * `skipHi` bound a contiguous run of body indices to ignore (the caller's own
- * structure), because passing a set across the wasm boundary per cast would
- * cost more than the cast.
+ * BEHIND the thing they exclude. `skip` lists the body handles to ignore,
+ * `skipCount` of them, written by the caller into the wasm heap: any set is one
+ * exact cast, where a run and a single slot made the caller walk a set they
+ * could not hold, and a walk never got out of a body thicker than its steps.
  */
 typedef struct
 {
 	ClosestRayHit closest;
 	World* world;
-	int exclude;
-	int skipLo;
-	int skipHi;
+	const int* skip;
+	int skipCount;
 } FilteredRayHit;
 
 static int BodyIndexOfShape( b3ShapeId shapeId )
@@ -3301,13 +3299,18 @@ static float OnFilteredRayHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, fl
 		return -1.0f;
 	}
 
-	// The exclusions are HANDLES, a run of them for one structure, so the hit is
-	// compared as one.
+	// The exclusions are HANDLES, so the hit is compared as one.
 	int slot = BodyIndexOfShape( shapeId );
 	int body = slot >= 0 ? HandleOfSlot( ctx->world, slot ) : -1;
-	if ( body >= 0 && ( body == ctx->exclude || ( body >= ctx->skipLo && body <= ctx->skipHi ) ) )
+	if ( body >= 0 )
 	{
-		return -1.0f;
+		for ( int i = 0; i < ctx->skipCount; ++i )
+		{
+			if ( ctx->skip[i] == body )
+			{
+				return -1.0f;
+			}
+		}
 	}
 
 	ctx->closest.fraction = fraction;
@@ -3320,7 +3323,7 @@ static float OnFilteredRayHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, fl
 }
 
 int b3w_cast_ray_filtered( int handle, float ox, float oy, float oz, float dx, float dy, float dz, int categoryBits,
-						   int maskBits, int exclude, int skipLo, int skipHi, float* out )
+						   int maskBits, const int* skip, int skipCount, float* out )
 {
 	World* world = GetWorld( handle );
 	if ( world == NULL )
@@ -3340,9 +3343,8 @@ int b3w_cast_ray_filtered( int handle, float ox, float oy, float oz, float dx, f
 
 	FilteredRayHit ctx = { .closest = { .fraction = 1.0f, .body = -1, .hit = false },
 						   .world = world,
-						   .exclude = exclude,
-						   .skipLo = skipLo,
-						   .skipHi = skipHi };
+						   .skip = skip,
+						   .skipCount = skipCount };
 
 	b3World_CastRay( world->id, ( b3Pos ){ ox, oy, oz }, ( b3Vec3 ){ dx, dy, dz }, filter, OnFilteredRayHit, &ctx );
 
@@ -3370,17 +3372,18 @@ int b3w_cast_ray_filtered( int handle, float ox, float oy, float oz, float dx, f
  * crossing into wasm per ray cost more than the cast — most rays run through
  * empty sky, and the tree's root turns them away in a few instructions.
  *
- * `rays` holds 6 floats per ray (origin, translation), `filters` 5 ints per
- * ray (categoryBits, maskBits, exclude, skipLo, skipHi), `out` 8 floats per
- * ray as `b3w_cast_ray_filtered` writes them, and `hits` what it returns.
+ * `rays` holds 6 floats per ray (origin, translation), `filters` 4 ints per
+ * ray (categoryBits, maskBits, then two body handles to skip, -1 for none: a
+ * round leaves out its shooter and the player), `out` 8 floats per ray as
+ * `b3w_cast_ray_filtered` writes them, and `hits` what it returns.
  */
 void b3w_cast_rays_filtered( int handle, int count, const float* rays, const int* filters, float* out, int* hits )
 {
 	for ( int i = 0; i < count; i++ )
 	{
 		const float* r = rays + 6 * i;
-		const int* f = filters + 5 * i;
-		hits[i] = b3w_cast_ray_filtered( handle, r[0], r[1], r[2], r[3], r[4], r[5], f[0], f[1], f[2], f[3], f[4], out + 8 * i );
+		const int* f = filters + 4 * i;
+		hits[i] = b3w_cast_ray_filtered( handle, r[0], r[1], r[2], r[3], r[4], r[5], f[0], f[1], f + 2, 2, out + 8 * i );
 	}
 }
 
