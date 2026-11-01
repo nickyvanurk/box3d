@@ -209,6 +209,11 @@ static void FreeForBox3D( void* mem )
  */
 #define MAX_WORLDS 16
 
+/** Boxes one step's arrivals are merged into: about one per machine that moves. See `World.arrivals`. */
+#define ARRIVAL_CAPACITY 64
+/** Boxes nearer than this, m, are one arrival: the parts of one machine. */
+#define ARRIVAL_JOIN 4.0f
+
 typedef struct World
 {
 	b3WorldId id;
@@ -385,6 +390,22 @@ typedef struct World
 
 	// pos(3) + quat(4) per body, interleaved, in SLOT order.
 	float* transforms;
+
+	/*
+	 * ARRIVALS: the boxes where something came to fill space since this step
+	 * began — a shape created, a body teleported, a fat bound enlarged by
+	 * motion — so the host can wake what it parked on the strength of an
+	 * empty box (a sleeping round) only when something reaches that box.
+	 * Merged as they come: one body's shapes, and boxes that touch, become
+	 * one; past the capacity a box joins the one it grows least. Fixed and
+	 * inside the struct, so the heap a snapshot copies never depends on how
+	 * many there were.
+	 */
+	float arrivals[ARRIVAL_CAPACITY * 6];
+	int arrivalCount;
+	int arrivalBody;
+	/** The host has read them: the next arrival starts the list again. */
+	bool arrivalsTaken;
 } World;
 
 /**
@@ -407,6 +428,88 @@ static World* GetWorld( int handle )
 	}
 
 	return &g_worlds[handle];
+}
+
+static void ForgetArrivals( World* world )
+{
+	memset( world->arrivals, 0, sizeof( world->arrivals ) );
+	world->arrivalCount = 0;
+	world->arrivalBody = -1;
+	world->arrivalsTaken = false;
+}
+
+/** Grow arrival `k` to take in `b`. */
+static void JoinArrival( World* world, int k, b3AABB b )
+{
+	float* a = world->arrivals + k * 6;
+	a[0] = b3MinFloat( a[0], b.lowerBound.x );
+	a[1] = b3MinFloat( a[1], b.lowerBound.y );
+	a[2] = b3MinFloat( a[2], b.lowerBound.z );
+	a[3] = b3MaxFloat( a[3], b.upperBound.x );
+	a[4] = b3MaxFloat( a[4], b.upperBound.y );
+	a[5] = b3MaxFloat( a[5], b.upperBound.z );
+}
+
+/** How much arrival `k` would grow, summed over its sides, to take in `b`; 0 when it is within ARRIVAL_JOIN. */
+static float ArrivalGrowth( const World* world, int k, b3AABB b )
+{
+	const float* a = world->arrivals + k * 6;
+	float grow = b3MaxFloat( 0.0f, a[0] - ARRIVAL_JOIN - b.lowerBound.x ) +
+				 b3MaxFloat( 0.0f, a[1] - ARRIVAL_JOIN - b.lowerBound.y ) +
+				 b3MaxFloat( 0.0f, a[2] - ARRIVAL_JOIN - b.lowerBound.z ) +
+				 b3MaxFloat( 0.0f, b.upperBound.x - a[3] - ARRIVAL_JOIN ) +
+				 b3MaxFloat( 0.0f, b.upperBound.y - a[4] - ARRIVAL_JOIN ) +
+				 b3MaxFloat( 0.0f, b.upperBound.z - a[5] - ARRIVAL_JOIN );
+	return grow;
+}
+
+/** Record that `body`'s shape now fills `b`. See `World.arrivals`. */
+static void AddArrival( World* world, int body, b3AABB b )
+{
+	if ( world->arrivalsTaken )
+	{
+		ForgetArrivals( world );
+	}
+
+	int last = world->arrivalCount - 1;
+	if ( last >= 0 && ( body == world->arrivalBody || ArrivalGrowth( world, last, b ) == 0.0f ) )
+	{
+		JoinArrival( world, last, b );
+		world->arrivalBody = body;
+		return;
+	}
+
+	world->arrivalBody = body;
+	if ( world->arrivalCount < ARRIVAL_CAPACITY )
+	{
+		float* a = world->arrivals + world->arrivalCount * 6;
+		a[0] = b.lowerBound.x;
+		a[1] = b.lowerBound.y;
+		a[2] = b.lowerBound.z;
+		a[3] = b.upperBound.x;
+		a[4] = b.upperBound.y;
+		a[5] = b.upperBound.z;
+		world->arrivalCount++;
+		return;
+	}
+
+	int best = 0;
+	float least = ArrivalGrowth( world, 0, b );
+	for ( int k = 1; k < ARRIVAL_CAPACITY && least > 0.0f; k++ )
+	{
+		float grow = ArrivalGrowth( world, k, b );
+		if ( grow < least )
+		{
+			least = grow;
+			best = k;
+		}
+	}
+	JoinArrival( world, best, b );
+}
+
+static void OnMovedBounds( int bodyIndex, b3AABB bounds, void* context )
+{
+	AddArrival( (World*)context, bodyIndex, bounds );
 }
 
 /** Grow the per-slot arrays to hold `needed` slots, doubling. */
@@ -854,6 +957,10 @@ void b3w_step( int handle, float timeStep, int subStepCount )
 	{
 		return;
 	}
+
+	// The step makes pairs from the broad-phase's moves and forgets them: what
+	// arrived since the last step is read first.
+	b3World_VisitMovedBounds( world->id, OnMovedBounds, world );
 
 	b3World_Step( world->id, timeStep, subStepCount );
 
@@ -3409,6 +3516,61 @@ int b3w_world_bounds( int handle, float* out )
 	out[4] = (float)bounds.upperBound.y;
 	out[5] = (float)bounds.upperBound.z;
 	return 1;
+}
+
+static bool OnAnyOverlap( b3ShapeId shapeId, void* context )
+{
+	(void)shapeId;
+	*(int*)context = 1;
+	return false;
+}
+
+/**
+ * 1 when some shape's broad-phase bound reaches into the box, else 0: the
+ * box a ray anywhere inside it could meet nothing in. The bounds are fat, so
+ * this says "maybe" for a shape near the box, never "no" for one in it.
+ */
+int b3w_overlap_any( int handle, float minX, float minY, float minZ, float maxX, float maxY, float maxZ )
+{
+	World* world = GetWorld( handle );
+	if ( world == NULL )
+	{
+		return 1;
+	}
+
+	int found = 0;
+	b3AABB box = { { minX, minY, minZ }, { maxX, maxY, maxZ } };
+	b3World_OverlapAABB( world->id, box, b3DefaultQueryFilter(), OnAnyOverlap, &found );
+	return found;
+}
+
+/**
+ * The boxes something arrived in since the last take (`World.arrivals`), min
+ * then max each, at `b3w_arrivals`; returns how many. Takes in what the step
+ * itself moved, so it is asked after a step and before the next.
+ */
+int b3w_take_arrivals( int handle )
+{
+	World* world = GetWorld( handle );
+	if ( world == NULL )
+	{
+		return 0;
+	}
+
+	if ( world->arrivalsTaken )
+	{
+		ForgetArrivals( world );
+	}
+	b3World_VisitMovedBounds( world->id, OnMovedBounds, world );
+	world->arrivalsTaken = true;
+	return world->arrivalCount;
+}
+
+/** Where `b3w_take_arrivals` leaves its boxes: fixed for the world's life. */
+float* b3w_arrivals( int handle )
+{
+	World* world = GetWorld( handle );
+	return world == NULL ? NULL : world->arrivals;
 }
 
 int b3w_cast_ray_detailed( int handle, float ox, float oy, float oz, float dx, float dy, float dz, float* out )

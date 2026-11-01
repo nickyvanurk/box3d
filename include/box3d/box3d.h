@@ -59,6 +59,15 @@ B3_API void b3World_Draw( b3WorldId worldId, b3DebugDraw* draw, uint64_t maskBit
 /// amount of padding.
 B3_API b3AABB b3World_GetBounds( b3WorldId worldId );
 
+/// Called with the fat bounds of one shape's broad-phase proxy and the index of its body.
+typedef void b3MovedBoundsFcn( int bodyIndex, b3AABB bounds, void* context );
+
+/// Visit every broad-phase proxy created, moved or enlarged since the broad-phase last made pairs (the start of
+/// the last step), in the broad-phase's own deterministic order, with the fat bounds it has now. This is all
+/// space a query may find occupied that it found empty before, as long as every static shape is made with
+/// `b3ShapeDef::invokeContactCreation` (the default): the broad-phase does not buffer a static proxy otherwise.
+B3_API void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* context );
+
 /// Get the body events for the current time step. The event data is transient. Do not store a reference to this data.
 B3_API b3BodyEvents b3World_GetBodyEvents( b3WorldId worldId );
 

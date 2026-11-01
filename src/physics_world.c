@@ -1741,6 +1741,26 @@ b3AABB b3World_GetBounds( b3WorldId worldId )
 	return worldBounds;
 }
 
+void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* context )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	b3BroadPhase* bp = &world->broadPhase;
+	for ( int i = 0; i < bp->moveArray.count; ++i )
+	{
+		int proxyKey = bp->moveArray.data[i];
+		b3DynamicTree* tree = bp->trees + B3_PROXY_TYPE( proxyKey );
+		int proxyId = B3_PROXY_ID( proxyKey );
+		int shapeId = (int)b3DynamicTree_GetUserData( tree, proxyId );
+		b3Shape* shape = b3Array_Get( world->shapes, shapeId );
+		fcn( shape->bodyId, b3DynamicTree_GetAABB( tree, proxyId ), context );
+	}
+}
+
 b3BodyEvents b3World_GetBodyEvents( b3WorldId worldId )
 {
 	b3World* world = b3GetUnlockedWorldFromId( worldId );
