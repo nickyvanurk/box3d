@@ -3362,6 +3362,52 @@ int b3w_cast_ray_filtered( int handle, float ox, float oy, float oz, float dx, f
 	return 1;
 }
 
+/**
+ * `count` filtered casts in one call: each exactly `b3w_cast_ray_filtered`
+ * with that ray's arguments, so a ray answers here what it answers alone.
+ *
+ * A host flying a thousand rounds casts one ray per round per step, and
+ * crossing into wasm per ray cost more than the cast — most rays run through
+ * empty sky, and the tree's root turns them away in a few instructions.
+ *
+ * `rays` holds 6 floats per ray (origin, translation), `filters` 5 ints per
+ * ray (categoryBits, maskBits, exclude, skipLo, skipHi), `out` 8 floats per
+ * ray as `b3w_cast_ray_filtered` writes them, and `hits` what it returns.
+ */
+void b3w_cast_rays_filtered( int handle, int count, const float* rays, const int* filters, float* out, int* hits )
+{
+	for ( int i = 0; i < count; i++ )
+	{
+		const float* r = rays + 6 * i;
+		const int* f = filters + 5 * i;
+		hits[i] = b3w_cast_ray_filtered( handle, r[0], r[1], r[2], r[3], r[4], r[5], f[0], f[1], f[2], f[3], f[4], out + 8 * i );
+	}
+}
+
+/**
+ * The box every shape in the world lies in — the union of the broadphase
+ * trees' roots — as min then max into `out`. A ray clear of it meets nothing,
+ * which the host checks before paying for a cast. 0 when the world has no
+ * shape, or is not there.
+ */
+int b3w_world_bounds( int handle, float* out )
+{
+	World* world = GetWorld( handle );
+	if ( world == NULL || b3World_GetCounters( world->id ).shapeCount == 0 )
+	{
+		return 0;
+	}
+
+	b3AABB bounds = b3World_GetBounds( world->id );
+	out[0] = (float)bounds.lowerBound.x;
+	out[1] = (float)bounds.lowerBound.y;
+	out[2] = (float)bounds.lowerBound.z;
+	out[3] = (float)bounds.upperBound.x;
+	out[4] = (float)bounds.upperBound.y;
+	out[5] = (float)bounds.upperBound.z;
+	return 1;
+}
+
 int b3w_cast_ray_detailed( int handle, float ox, float oy, float oz, float dx, float dy, float dz, float* out )
 {
 	World* world = GetWorld( handle );
