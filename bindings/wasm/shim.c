@@ -3746,6 +3746,26 @@ void b3w_body_defer_mass( int handle, int body, int deferred )
 	ApplyMass( world, body );
 }
 
+void b3w_set_body_mass( int handle, int body, float mass );
+
+/**
+ * End a deferral on a body that weighs what the host says. `b3w_set_body_mass`
+ * derives from the shapes itself, so applying them first as well paid for every
+ * shape twice on each edit of a machine.
+ */
+void b3w_body_release_mass( int handle, int body, float mass )
+{
+	World* world = GetWorld( handle );
+	int slot = world != NULL ? SlotOf( world, body ) : -1;
+	if ( slot < 0 )
+	{
+		return;
+	}
+
+	world->massDeferred[slot] = 0;
+	b3w_set_body_mass( handle, body, mass );
+}
+
 // --- shape mutation ------------------------------------------------------
 
 /**
