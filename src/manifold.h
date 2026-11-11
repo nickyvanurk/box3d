@@ -51,16 +51,20 @@ b3AxisQuery b3ComputeSeparatingAxisAtWidth( const b3HullData* hullA, const b3Hul
 void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
 							b3Transform transformBtoA, b3SATCache* cache, int simdWidth );
 
+void b3BuildTriangleAndCapsuleFaceContact( b3LocalManifold* manifold, const b3Vec3* triangle, b3Plane plane,
+										   const b3Capsule* capsule );
+
+void b3BuildTriangleAndHullFaceContact( b3LocalManifold* manifold, int capacity, const b3Vec3* triangle, const b3HullData* hull,
+										 b3SATCache* cache, bool enableSpeculative );
+
 b3AxisQuery b3ComputeSeparatingAxisW4( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
 									   float speculativeDistance );
 b3AxisQuery b3ComputeSeparatingAxisW8( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
 									   float speculativeDistance );
 
 // The convex collide functions with the distance a separated pair still gets
-// manifold points within. The public ones use B3_SPECULATIVE_DISTANCE, or none
-// for sphere-sphere and capsule-sphere, which upstream builds only on overlap;
-// the narrow phase passes more for two dynamic bodies closing on each other
-// (see b3CollideTask).
+// manifold points within. The public ones use B3_SPECULATIVE_DISTANCE; the narrow
+// phase passes more for two dynamic bodies closing on each other (see b3CollideTask).
 b3AxisQuery b3ComputeSeparatingAxisWithin( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
 										   int simdWidth, float speculativeDistance );
 void b3CollideHullAndSphereWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Sphere* sphereB,
