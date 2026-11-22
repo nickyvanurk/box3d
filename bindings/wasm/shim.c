@@ -1246,13 +1246,7 @@ int b3w_create_body( int handle, int bodyType, float px, float py, float pz, flo
 	def.linearDamping = linearDamping;
 	def.angularDamping = angularDamping;
 	def.isBullet = continuous != 0;
-
-	if ( lockRotations != 0 )
-	{
-		def.motionLocks.angularX = true;
-		def.motionLocks.angularY = true;
-		def.motionLocks.angularZ = true;
-	}
+	def.fixedRotation = lockRotations != 0;
 
 	int slot = ReserveNextBodySlot( world );
 	world->bodies[slot] = b3CreateBody( world->id, &def );
@@ -1904,23 +1898,6 @@ void b3w_set_target_transform( int handle, int body, float x, float y, float z, 
 	BODY_OR_RETURN( id, handle, body )
 	b3WorldTransform target = { .p = ( b3Pos ){ x, y, z }, .q = ( b3Quat ){ qx, qy, qz, qw } };
 	b3Body_SetTargetTransform( id, target, dt, true );
-}
-
-/** Lock roll and pitch, for a character that must stay on its feet; yaw stays free. */
-void b3w_set_rotation_lock( int handle, int body, int locked )
-{
-	BODY_OR_RETURN( id, handle, body )
-	b3MotionLocks locks = b3Body_GetMotionLocks( id );
-	locks.angularX = locked != 0;
-	locks.angularZ = locked != 0;
-	b3Body_SetMotionLocks( id, locks );
-	// Box3D re-derives the mass from shapes when the locks change.
-	World* world = GetWorld( handle );
-	int slot = SlotOf( world, body );
-	if ( world->massStated[slot] != 0 )
-	{
-		ApplyMass( world, slot );
-	}
 }
 
 void b3w_set_damping( int handle, int body, float linear, float angular )
