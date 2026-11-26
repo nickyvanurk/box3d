@@ -4690,6 +4690,51 @@ void b3w_vehicle_place_wheels( int worldHandle )
 	}
 }
 
+/**
+ * Bring a vehicle's wheels along after the host MOVED its machine — set it down,
+ * righted it, turned it, docked it — and place them on what is under them there.
+ *
+ * The host moves the bodies it owns, and the wheels are not among them, so they
+ * stayed where the machine was. The catch in `b3w_vehicle_prepare` puts back
+ * only a wheel past its suspension's reach, and hangs it at its rest length: a
+ * car set down 150 m away stood on nothing for its first steps and sank onto its
+ * springs at up to 1.1 m/s, and one lifted or turned by less than the reach was
+ * hauled back by its joint. Here each wheel keeps the pose it had against the
+ * chassis as it stood before the move (`p`, `q`), moves with the chassis as it
+ * moves now, and is placed as the end of a step places it.
+ */
+void b3w_vehicle_carry_wheels( int handle, double px, double py, double pz, float qx, float qy, float qz, float qw )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+
+	b3Pos fromP = { px, py, pz };
+	b3Quat fromQ = { { qx, qy, qz }, qw };
+	b3WorldTransform to = b3Body_GetTransform( v->chassis );
+	b3Vec3 spin = b3Body_GetAngularVelocity( v->chassis );
+
+	for ( int i = 0; i < v->wheelCount; i++ )
+	{
+		Wheel* w = &v->wheels[i];
+		if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+		{
+			continue;
+		}
+
+		b3WorldTransform t = b3Body_GetTransform( w->body );
+		b3Vec3 local = b3InvRotateVector( fromQ, SubPos( t.p, fromP ) );
+		b3Pos p = AddPosVec( to.p, b3RotateVector( to.q, local ) );
+		b3Body_SetTransform( w->body, p, b3NormalizeQuat( b3MulQuat( to.q, b3InvMulQuat( fromQ, t.q ) ) ) );
+		b3Body_SetLinearVelocity( w->body, b3Body_GetWorldPointVelocity( v->chassis, p ) );
+		b3Body_SetAngularVelocity( w->body, spin );
+	}
+
+	CastAndPlaceWheels( v );
+}
+
 /** How many wheel bodies are awake, across every vehicle in the world. They are
  *  invisible to the body iteration — the controller owns them — so this is the
  *  only way to see one holding an island awake. */
