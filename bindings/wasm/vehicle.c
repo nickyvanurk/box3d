@@ -4373,6 +4373,13 @@ WHEEL_RATE_SETTER( b3w_vehicle_set_suspension_relaxation, dampingRelaxation )
 WHEEL_RATE_SETTER( b3w_vehicle_set_suspension_rest_length, suspensionRestLength )
 WHEEL_RATE_SETTER( b3w_vehicle_set_max_suspension_travel, maxSuspensionTravel )
 WHEEL_SETTER( b3w_vehicle_set_wheel_inertia, inertia )
+/**
+ * The wheel's spin, rad/s, set outright: a wheel the host builds again (a
+ * machine rebuilt, or landed in place of the one it was) turns on as it
+ * turned, rather than starting from rest and dragging the machine and its
+ * engine's revs down through the tyre while it spins back up.
+ */
+WHEEL_SETTER( b3w_vehicle_set_wheel_spin, angularVelocity )
 WHEEL_SETTER( b3w_vehicle_set_max_suspension_force, maxSuspensionForce )
 WHEEL_SETTER( b3w_vehicle_set_anti_squat, antiSquat )
 
