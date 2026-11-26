@@ -4735,6 +4735,75 @@ void b3w_vehicle_carry_wheels( int handle, double px, double py, double pz, floa
 	CastAndPlaceWheels( v );
 }
 
+/**
+ * Where a vehicle stands: `out[0]` the lowest point of its chassis's shapes
+ * that are not the suspension's (tyres, bump stops), `out[1]` the lowest point
+ * of its treads where its wheels hang now. Either is +inf when it has none.
+ *
+ * A machine set down by the host stands on its treads, with everything else
+ * clear of the ground. Its whole bound cannot say that: the tyres hang from it,
+ * so a set-down measured on it left the treads a hand's breadth up and the
+ * machine fell onto them. Nor can the tyre colliders: they reach down to a
+ * loaded tread estimated from the spring, which on the corpus's cars stood
+ * 1.4 to 3.7 cm below where their treads were.
+ */
+void b3w_vehicle_footing( int handle, float* out )
+{
+	out[0] = INFINITY;
+	out[1] = INFINITY;
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+
+	int count = b3Body_GetShapeCount( v->chassis );
+	b3ShapeId* shapes = malloc( (size_t)( count > 0 ? count : 1 ) * sizeof( b3ShapeId ) );
+	if ( shapes == NULL )
+	{
+		return;
+	}
+	count = b3Body_GetShapes( v->chassis, shapes, count );
+
+	for ( int i = 0; i < count; i++ )
+	{
+		if ( ( (intptr_t)b3Shape_GetUserData( shapes[i] ) & B3W_TYRE_TAG ) != 0 )
+		{
+			continue;
+		}
+		float low = (float)b3Shape_GetAABB( shapes[i] ).lowerBound.y;
+
+		// The bump stops are the suspension's too: they sit at the hard points and meet the ground only past travel.
+		bool stop = false;
+		for ( int k = 0; k < v->wheelCount && !stop; k++ )
+		{
+			stop = B3_ID_EQUALS( shapes[i], v->wheels[k].stopShape );
+		}
+		if ( stop )
+		{
+			continue;
+		}
+		out[0] = low < out[0] ? low : out[0];
+	}
+	free( shapes );
+
+	// The tread exactly, not its bound, which is widened by the speculative
+	// distance: a ring of `radius` about the body's local Z, `width` along it.
+	for ( int i = 0; i < v->wheelCount; i++ )
+	{
+		Wheel* w = &v->wheels[i];
+		if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+		{
+			continue;
+		}
+		b3WorldTransform t = b3Body_GetTransform( w->body );
+		float ay = b3RotateVector( t.q, B3_LITERAL( b3Vec3 ){ 0.0f, 0.0f, 1.0f } ).y;
+		float across = 1.0f - ay * ay;
+		float low = (float)t.p.y - w->radius * sqrtf( across > 0.0f ? across : 0.0f ) - 0.5f * w->width * fabsf( ay );
+		out[1] = low < out[1] ? low : out[1];
+	}
+}
+
 /** How many wheel bodies are awake, across every vehicle in the world. They are
  *  invisible to the body iteration — the controller owns them — so this is the
  *  only way to see one holding an island awake. */
