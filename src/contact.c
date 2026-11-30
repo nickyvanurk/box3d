@@ -141,6 +141,134 @@ void b3InitializeContactRegisters( void )
 	}
 }
 
+void b3ResizeContactManifolds( b3World* world, b3Contact* contact, int count )
+{
+	B3_ASSERT( 0 <= count && count <= B3_MAX_MANIFOLDS );
+
+	int oldCount = contact->manifoldCount;
+	if ( oldCount != count )
+	{
+		// Zeroed by the allocator.
+		b3FreeManifolds( world, contact->manifolds, oldCount );
+		contact->manifolds = b3AllocateManifolds( world, count );
+		contact->manifoldCount = count;
+	}
+	else if ( count > 0 )
+	{
+		memset( contact->manifolds, 0, count * sizeof( b3Manifold ) );
+	}
+}
+
+void b3UpdateRecycledManifolds( b3Contact* contact, const b3BodySim* bodySimA, const b3BodySim* bodySimB )
+{
+	b3Quat dqA = b3MulQuat( bodySimA->transform.q, b3Conjugate( contact->cachedRotationA ) );
+	b3Quat dqB = b3MulQuat( bodySimB->transform.q, b3Conjugate( contact->cachedRotationB ) );
+	b3Matrix3 matrixA = b3MakeMatrixFromQuat( dqA );
+	b3Matrix3 matrixB = b3MakeMatrixFromQuat( dqB );
+
+	// Minimize round-off.
+	b3Vec3 dc = b3SubPos( bodySimB->center, bodySimA->center );
+
+	int manifoldCount = contact->manifoldCount;
+	b3Manifold* manifolds = contact->manifolds;
+	for ( int manifoldIndex = 0; manifoldIndex < manifoldCount; ++manifoldIndex )
+	{
+		b3Manifold* manifold = manifolds + manifoldIndex;
+		b3Vec3 normal = manifold->normal;
+
+		int pointCount = manifold->pointCount;
+		for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+		{
+			// Keep anchors but update separation, same as sub-stepping. This eliminates jitter.
+			b3ManifoldPoint* mp = manifold->points + pointIndex;
+			b3Vec3 rA = b3MulMV( matrixA, mp->anchorA );
+			b3Vec3 rB = b3MulMV( matrixB, mp->anchorB );
+			b3Vec3 dp = b3Add( dc, b3Sub( rB, rA ) );
+			mp->separation = mp->baseSeparation + b3Dot( dp, normal );
+			mp->normalVelocity = 0.0f;
+			mp->persisted = true;
+		}
+	}
+}
+
+static bool b3QuatEqual( b3Quat a, b3Quat b )
+{
+	return a.v.x == b.v.x && a.v.y == b.v.y && a.v.z == b.v.z && a.s == b.s;
+}
+
+bool b3IsRecycledContactTurning( const b3Contact* contact, const b3BodySim* bodySimA, const b3BodySim* bodySimB )
+{
+	return b3QuatEqual( bodySimA->transform.q, contact->cachedRotationA ) == false &&
+		   b3QuatEqual( bodySimB->transform.q, contact->cachedRotationB ) == false;
+}
+
+// The manifold is in world space, so a pair turning TOGETHER leaves it behind: the
+// relative pose has not moved, so it is kept, but the faces it was taken from have
+// turned. A block riding a tipping plank went on pressing straight down until the
+// angular gate tripped at 10 degrees: nothing could slide off a slope gentler
+// than that, whatever its friction, and a block that held crept against stale
+// anchors. So the normal and anchors are carried by the rotation the two bodies
+// SHARE since the cache, the smaller of their two turns (what is left of the other
+// is relative, which the gate bounds). A body that has not turned since the cache,
+// static or rotation-locked, shares no turn, so its pairs are left exactly as they were.
+void b3CarryRecycledManifolds( b3Contact* contact, const b3BodySim* bodySimA, const b3BodySim* bodySimB )
+{
+	b3Quat dqA = b3MulQuat( bodySimA->transform.q, b3Conjugate( contact->cachedRotationA ) );
+	b3Quat dqB = b3MulQuat( bodySimB->transform.q, b3Conjugate( contact->cachedRotationB ) );
+	b3Quat shared = b3AbsFloat( dqA.s ) >= b3AbsFloat( dqB.s ) ? dqA : dqB;
+	b3Matrix3 carry = b3MakeMatrixFromQuat( b3MulQuat( shared, b3Conjugate( contact->carriedRotation ) ) );
+	contact->carriedRotation = shared;
+
+	// The carried anchors already hold the shared turn; separation needs the rest.
+	b3Matrix3 matrixA = b3MakeMatrixFromQuat( b3MulQuat( dqA, b3Conjugate( shared ) ) );
+	b3Matrix3 matrixB = b3MakeMatrixFromQuat( b3MulQuat( dqB, b3Conjugate( shared ) ) );
+
+	// Minimize round-off.
+	b3Vec3 dc = b3SubPos( bodySimB->center, bodySimA->center );
+
+	int manifoldCount = contact->manifoldCount;
+	b3Manifold* manifolds = contact->manifolds;
+	for ( int manifoldIndex = 0; manifoldIndex < manifoldCount; ++manifoldIndex )
+	{
+		b3Manifold* manifold = manifolds + manifoldIndex;
+		b3Vec3 normal = b3Normalize( b3MulMV( carry, manifold->normal ) );
+		manifold->normal = normal;
+
+		int pointCount = manifold->pointCount;
+		for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+		{
+			b3ManifoldPoint* mp = manifold->points + pointIndex;
+			mp->anchorA = b3MulMV( carry, mp->anchorA );
+			mp->anchorB = b3MulMV( carry, mp->anchorB );
+			b3Vec3 rA = b3MulMV( matrixA, mp->anchorA );
+			b3Vec3 rB = b3MulMV( matrixB, mp->anchorB );
+			b3Vec3 dp = b3Add( dc, b3Sub( rB, rA ) );
+			mp->separation = mp->baseSeparation + b3Dot( dp, normal );
+			mp->normalVelocity = 0.0f;
+			mp->persisted = true;
+		}
+	}
+}
+
+void b3PrepareRecycledContact( b3Contact* contact, const b3BodySim* awakeSims, const b3BodySim* staticSims )
+{
+	if ( ( contact->flags & b3_simRecycled ) == 0 )
+	{
+		return;
+	}
+
+	// Contacts in the constraint graph only have awake and static bodies.
+	int encodedA = contact->encodedBodySimA;
+	int encodedB = contact->encodedBodySimB;
+	B3_ASSERT( encodedA >= 0 || b3IsStaticSimIndex( encodedA ) );
+	B3_ASSERT( encodedB >= 0 || b3IsStaticSimIndex( encodedB ) );
+	const b3BodySim* bodySimA = encodedA >= 0 ? awakeSims + encodedA : staticSims - encodedA - 2;
+	const b3BodySim* bodySimB = encodedB >= 0 ? awakeSims + encodedB : staticSims - encodedB - 2;
+
+	b3UpdateRecycledManifolds( contact, bodySimA, bodySimB );
+	contact->flags &= ~b3_simRecycled;
+}
+
 void b3CreateContact( b3World* world, b3Shape* shapeA, b3Shape* shapeB, int childIndex )
 {
 	b3ShapeType typeA = shapeA->type;
@@ -343,9 +471,7 @@ void b3DestroyContact( b3World* world, b3Contact* contact, bool wakeBodies )
 	uint64_t pairKey = b3ShapePairKey( contact->shapeIdA, contact->shapeIdB, contact->childIndex );
 	b3RemoveKey( &world->broadPhase.pairSet, pairKey );
 
-	b3FreeManifolds( world, contact->manifolds, contact->manifoldCount );
-	contact->manifolds = NULL;
-	contact->manifoldCount = 0;
+	b3ResizeContactManifolds( world, contact, 0 );
 
 	b3ContactEdge* edgeA = contact->edges + 0;
 	b3ContactEdge* edgeB = contact->edges + 1;
@@ -480,9 +606,12 @@ void b3DestroyContact( b3World* world, b3Contact* contact, bool wakeBodies )
 }
 
 static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact* contact, const b3Shape* shapeA,
-									 b3WorldTransform xfA, const b3Shape* shapeB, b3WorldTransform xfB, float speculativeDistance,
-									 b3Arena arena )
+									 const b3WorldTransform* xfA, const b3Shape* shapeB, const b3WorldTransform* xfB,
+									 float speculativeDistance, const b3Arena* parentArena )
 {
+	// Local copy so the allocations are released on return
+	b3Arena arena = *parentArena;
+
 	b3ShapeType typeA = shapeA->type;
 	b3ShapeType typeB = shapeB->type;
 
@@ -494,7 +623,7 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 	b3LocalManifold geomManifold = { 0 };
 	geomManifold.points = pointBuffer;
 
-	b3Transform transformBtoA = b3InvMulWorldTransforms( xfA, xfB );
+	b3Transform transformBtoA = b3InvMulWorldTransforms( *xfA, *xfB );
 
 	if ( typeA == b3_sphereShape )
 	{
@@ -542,35 +671,34 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 
 	if ( geomManifold.pointCount == 0 )
 	{
+		// Avoid the call in the common case of no manifold. This path is hot for non-touching contacts.
 		if ( contact->manifoldCount > 0 )
 		{
-			b3FreeManifolds( world, contact->manifolds, contact->manifoldCount );
-			contact->manifolds = NULL;
-			contact->manifoldCount = 0;
+			b3ResizeContactManifolds( world, contact, 0 );
 		}
-
 		return false;
 	}
 
 	b3ManifoldPoint oldPoints[B3_MAX_MANIFOLD_POINTS];
 	int oldCount = 0;
 
+	B3_ASSERT( contact->manifoldCount <= 1 );
 	if ( contact->manifoldCount == 0 )
 	{
-		contact->manifolds = b3AllocateManifolds( world, 1 );
-		contact->manifoldCount = 1;
+		b3ResizeContactManifolds( world, contact, 1 );
 	}
 	else
 	{
-		oldCount = contact->manifolds[0].pointCount;
-		memcpy( oldPoints, contact->manifolds[0].points, oldCount * sizeof( b3ManifoldPoint ) );
+		const b3Manifold* oldManifold = contact->manifolds;
+		oldCount = oldManifold->pointCount;
+		memcpy( oldPoints, oldManifold->points, oldCount * sizeof( b3ManifoldPoint ) );
 	}
 
 	b3Manifold* manifold = contact->manifolds;
 	B3_ASSERT( 0 < geomManifold.pointCount && geomManifold.pointCount <= B3_MAX_MANIFOLD_POINTS );
 	manifold->pointCount = geomManifold.pointCount;
 
-	b3Matrix3 matrixA = b3MakeMatrixFromQuat( xfA.q );
+	b3Matrix3 matrixA = b3MakeMatrixFromQuat( xfA->q );
 	manifold->normal = b3MulMV( matrixA, geomManifold.normal );
 
 	// Store point data in contact
@@ -581,7 +709,7 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 
 		// Contact points are computed in frame A
 		target->anchorA = b3MulMV( matrixA, source->point );
-		target->anchorB = b3Add( target->anchorA, b3SubPos( xfA.p, xfB.p ) );
+		target->anchorB = b3Add( target->anchorA, b3SubPos( xfA->p, xfB->p ) );
 		target->separation = source->separation;
 		target->featureId = b3MakeFeatureId( source->pair );
 		target->triangleIndex = B3_NULL_INDEX;
@@ -622,8 +750,9 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 	return true;
 }
 
-static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA, b3WorldTransform xfA,
-								   b3Shape* shapeB, b3WorldTransform xfB, bool flip, float speculativeDistance, b3Arena arena )
+static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA,
+								   const b3WorldTransform* xfA, b3Shape* shapeB, const b3WorldTransform* xfB, bool flip,
+								   float speculativeDistance, const b3Arena* arena )
 {
 	// Compute new manifold
 	bool touching = b3ComputeConvexManifold( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, speculativeDistance, arena );
@@ -639,7 +768,7 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
 	if ( flip )
 	{
 		// Not flipping the feature ids because they just need to match and flipping is consistent.
-		b3Manifold* manifold = contact->manifolds + 0;
+		b3Manifold* manifold = contact->manifolds;
 		manifold->normal = b3Neg( manifold->normal );
 		int pointCount = manifold->pointCount;
 		for ( int i = 0; i < pointCount; ++i )
@@ -699,8 +828,8 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
 		contact->rollingResistance = 0.0f;
 	}
 
-	b3Vec3 tangentVelocityA = b3RotateVector( xfA.q, materialA->tangentVelocity );
-	b3Vec3 tangentVelocityB = b3RotateVector( xfB.q, materialB->tangentVelocity );
+	b3Vec3 tangentVelocityA = b3RotateVector( xfA->q, materialA->tangentVelocity );
+	b3Vec3 tangentVelocityB = b3RotateVector( xfB->q, materialB->tangentVelocity );
 	contact->tangentVelocity = b3Sub( tangentVelocityA, tangentVelocityB );
 
 	if ( world->preSolveFcn && ( contact->flags & b3_simEnablePreSolveEvents ) != 0 )
@@ -709,15 +838,14 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
 		b3ShapeId shapeIdB = { shapeB->id + 1, world->worldId, shapeB->generation };
 
 		// this call assumes thread safety
-		b3Pos point = b3OffsetPos( xfA.p, contact->manifolds[0].points[0].anchorA );
-		b3Vec3 normal = contact->manifolds[0].normal;
+		const b3Manifold* manifold = contact->manifolds;
+		b3Pos point = b3OffsetPos( xfA->p, manifold->points[0].anchorA );
+		b3Vec3 normal = manifold->normal;
 		touching = world->preSolveFcn( shapeIdA, shapeIdB, point, normal, world->preSolveContext );
 		if ( touching == false )
 		{
 			// disable contact
-			b3FreeManifolds( world, contact->manifolds, contact->manifoldCount );
-			contact->manifolds = NULL;
-			contact->manifoldCount = 0;
+			b3ResizeContactManifolds( world, contact, 0 );
 
 			// Invalidate recycling cache.
 			contact->flags &= ~b3_relativeTransformValid;
@@ -739,10 +867,16 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
 
 // Update the contact manifold and touching status.
 // Note: do not assume the shape AABBs are overlapping or are valid.
+// The transforms and the arena are passed by pointer through the narrow phase. Passing these 24-28 byte structs by
+// value puts them on the stack and the compiler's piecewise copy caused store forwarding stalls. Pass the
+// caller's pointers down rather than pointers to recently written locals.
 bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA, b3Vec3 localCenterA,
-					  b3WorldTransform xfA, b3Shape* shapeB, b3Vec3 localCenterB, b3WorldTransform xfB, bool isFast,
-					  float speculativeDistance, b3Arena arena )
+					  const b3WorldTransform* transformA, b3Shape* shapeB, b3Vec3 localCenterB,
+					  const b3WorldTransform* transformB, bool isFast, float speculativeDistance, const b3Arena* arena )
 {
+	b3WorldTransform xfA = *transformA;
+	b3WorldTransform xfB = *transformB;
+
 	bool touching;
 
 	B3_ASSERT( shapeB->type != b3_compoundShape );
@@ -775,12 +909,12 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 			{
 				// Flip
 				bool flip = true;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, xfB, &childShapeA, xfA, flip, speculativeDistance, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, transformB, &childShapeA, transformA, flip, speculativeDistance, arena );
 			}
 			else
 			{
 				bool flip = false;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfA, shapeB, xfB, flip, speculativeDistance, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, transformA, shapeB, transformB, flip, speculativeDistance, arena );
 			}
 		}
 		else if ( child.type == b3_hullShape )
@@ -788,15 +922,15 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 			childShapeA.hull = child.hull;
 			b3WorldTransform xfChild = b3MulWorldTransforms( xfA, child.transform );
 			bool flip = false;
-			touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfChild, shapeB, xfB, flip, speculativeDistance, arena );
+			touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, &xfChild, shapeB, transformB, flip, speculativeDistance, arena );
 		}
 		else if ( child.type == b3_meshShape )
 		{
 			childShapeA.mesh = child.mesh;
 			b3WorldTransform xfChild = b3MulWorldTransforms( xfA, child.transform );
 
-			touching = b3ComputeMeshManifolds( world, workerIndex, contact, &childShapeA, child.materialIndices, xfChild, shapeB,
-											   xfB, isFast, arena );
+			touching = b3ComputeMeshManifolds( world, workerIndex, contact, &childShapeA, child.materialIndices, &xfChild, shapeB,
+											   transformB, isFast, arena );
 
 			if ( touching && ( ( shapeA->flags & b3_enableHitEvents ) || ( shapeB->flags & b3_enableHitEvents ) ) )
 			{
@@ -819,22 +953,23 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 			{
 				// Flip
 				bool flip = true;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, xfB, &childShapeA, xfA, flip, speculativeDistance, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, transformB, &childShapeA, transformA, flip, speculativeDistance, arena );
 			}
 			else
 			{
 				bool flip = false;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfA, shapeB, xfB, flip, speculativeDistance, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, transformA, shapeB, transformB, flip, speculativeDistance, arena );
 			}
 		}
 
 		// The anchor is relative to the child origin but oriented in world space.
 		// Offset the anchor to be relative to the compound origin.
 		int manifoldCount = contact->manifoldCount;
+		b3Manifold* manifolds = contact->manifolds;
 		b3Vec3 offset = b3RotateVector( xfA.q, child.transform.p );
 		for ( int i = 0; i < manifoldCount; ++i )
 		{
-			b3Manifold* manifold = contact->manifolds + i;
+			b3Manifold* manifold = manifolds + i;
 			int pointCount = manifold->pointCount;
 			for ( int j = 0; j < pointCount; ++j )
 			{
@@ -848,7 +983,7 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 		// Does this contact touch a mesh or height-field?
 
 		// Compute mesh manifolds
-		touching = b3ComputeMeshManifolds( world, workerIndex, contact, shapeA, NULL, xfA, shapeB, xfB, isFast, arena );
+		touching = b3ComputeMeshManifolds( world, workerIndex, contact, shapeA, NULL, transformA, shapeB, transformB, isFast, arena );
 
 		if ( touching && ( ( shapeA->flags & b3_enableHitEvents ) || ( shapeB->flags & b3_enableHitEvents ) ) )
 		{
@@ -865,7 +1000,7 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 	{
 		// Convex-vs-convex
 		bool flip = false;
-		touching = b3UpdateConvexContact( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, flip, speculativeDistance, arena );
+		touching = b3UpdateConvexContact( world, workerIndex, contact, shapeA, transformA, shapeB, transformB, flip, speculativeDistance, arena );
 	}
 
 	if ( touching )
@@ -874,9 +1009,10 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 		b3Vec3 centerB = b3RotateVector( xfB.q, localCenterB );
 
 		// Adjust anchors to be relative to center of mass
+		b3Manifold* manifolds = contact->manifolds;
 		for ( int i = 0; i < contact->manifoldCount; ++i )
 		{
-			b3Manifold* manifold = contact->manifolds + i;
+			b3Manifold* manifold = manifolds + i;
 			for ( int j = 0; j < manifold->pointCount; ++j )
 			{
 				b3ManifoldPoint* mp = manifold->points + j;
