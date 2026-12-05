@@ -18,6 +18,7 @@
 // integers has no business making a host call per contact pair.
 
 #include "box3d/box3d.h"
+#include "cmath.h"
 
 #include <malloc.h>
 #include <stdio.h>
@@ -4456,8 +4457,8 @@ static void PushCircle( DebugSink* sink, b3WorldTransform t, b3Vec3 centre, b3Ve
 	for ( int i = 0; i <= segments; i++ )
 	{
 		float angle = ( 2.0f * 3.14159265f * (float)i ) / (float)segments;
-		float ca = cosf( angle ) * radius;
-		float sa = sinf( angle ) * radius;
+		float ca = cmath_cosf( angle ) * radius;
+		float sa = cmath_sinf( angle ) * radius;
 		b3Vec3 local = { centre.x + axisA.x * ca + axisB.x * sa, centre.y + axisA.y * ca + axisB.y * sa,
 						 centre.z + axisA.z * ca + axisB.z * sa };
 		b3Vec3 world = ToWorld( t, local );

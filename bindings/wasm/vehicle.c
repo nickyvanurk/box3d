@@ -28,6 +28,7 @@
 
 #include "box3d/box3d.h"
 #include "box3d/math_functions.h"
+#include "cmath.h"
 
 #include <float.h>
 #include <math.h>
@@ -1330,7 +1331,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	for ( int i = 0; i < TREAD_SEGMENTS; i++ )
 	{
 		float a = ( 2.0f * 3.14159265358979f * (float)i ) / (float)TREAD_SEGMENTS;
-		b3Vec3 radial = Add3( Scale( t1, r * cosf( a ) ), Scale( t2, r * sinf( a ) ) );
+		b3Vec3 radial = Add3( Scale( t1, r * cmath_cosf( a ) ), Scale( t2, r * cmath_sinf( a ) ) );
 		points[i] = Add3( radial, Scale( axle, half ) );
 		points[i + TREAD_SEGMENTS] = Add3( radial, Scale( axle, -half ) );
 	}
@@ -1344,7 +1345,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 					   .owner = v->owner,
 					   .worldHandle = v->worldHandle,
 					   .groundUp = groundUp,
-					   .minSurfaceUpFacing = cosf( w->surfaceRejectAngle ),
+					   .minSurfaceUpFacing = cmath_cosf( w->surfaceRejectAngle ),
 					   .hardPoint = source,
 					   .castStart = castStart,
 					   .translation = Scale( direction, raylen + offset ),
@@ -1381,7 +1382,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	w->info.lastAxleWs = axle;
 	w->info.lastToi = maxToi;
 
-	bool accepted = cast.count > 0 && suspensionDownward > cosf( w->suspensionRejectAngle );
+	bool accepted = cast.count > 0 && suspensionDownward > cmath_cosf( w->suspensionRejectAngle );
 
 	w->info.groundBody = -1;
 	w->info.groundBodyId = b3_nullBodyId;
@@ -1512,7 +1513,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 		// there is little to catch up on when the ground returns. ~200 ms TC.
 		float droopLength = w->suspensionRestLength + w->maxSuspensionTravel;
 		float timeConstant = 0.2f;
-		float factor = 1.0f - expf( -dt / timeConstant );
+		float factor = 1.0f - cmath_expf( -dt / timeConstant );
 		w->info.suspensionLength += ( droopLength - w->info.suspensionLength ) * factor;
 		w->info.bottomedOut = false;
 		w->info.bottomOutOvershoot = 0.0f;
@@ -2800,7 +2801,7 @@ static void CreateWheelBody( Vehicle* v, Wheel* w )
 	for ( int i = 0; i < TREAD_SEGMENTS; i++ )
 	{
 		float a = ( 2.0f * 3.14159265358979f * (float)i ) / (float)TREAD_SEGMENTS;
-		b3Vec3 radial = { w->radius * cosf( a ), w->radius * sinf( a ), 0.0f };
+		b3Vec3 radial = { w->radius * cmath_cosf( a ), w->radius * cmath_sinf( a ), 0.0f };
 		ring[i] = Add3( radial, B3_LITERAL( b3Vec3 ){ 0.0f, 0.0f, 0.5f * w->width } );
 		ring[i + TREAD_SEGMENTS] = Add3( radial, B3_LITERAL( b3Vec3 ){ 0.0f, 0.0f, -0.5f * w->width } );
 	}
@@ -3107,7 +3108,7 @@ static void UpdateTyre( Vehicle* v, Wheel* w, int index )
 			for ( int i = 0; i < TREAD_SEGMENTS; i++ )
 			{
 				float a = ( 2.0f * 3.14159265358979f * (float)i ) / (float)TREAD_SEGMENTS;
-				b3Vec3 radial = Add3( Scale( ahead, tread * cosf( a ) ), Scale( up, tread * sinf( a ) ) );
+				b3Vec3 radial = Add3( Scale( ahead, tread * cmath_cosf( a ) ), Scale( up, tread * cmath_sinf( a ) ) );
 				points[count++] = Add3( Add3( hub, radial ), Scale( axle, 0.5f * w->width ) );
 				points[count++] = Add3( Add3( hub, radial ), Scale( axle, -0.5f * w->width ) );
 			}
@@ -4596,8 +4597,10 @@ int b3w_vehicle_debug_draw( int worldHandle, float* verts, float* colors, int ca
 					float a0 = ( 2.0f * 3.14159265358979f * (float)k ) / (float)segments;
 					float a1 = ( 2.0f * 3.14159265358979f * (float)( k + 1 ) ) / (float)segments;
 
-					b3Vec3 p0 = Add3( Add3( Scale( u, r * cosf( a0 ) ), Scale( n, r * sinf( a0 ) ) ), Scale( axle, offset ) );
-					b3Vec3 p1 = Add3( Add3( Scale( u, r * cosf( a1 ) ), Scale( n, r * sinf( a1 ) ) ), Scale( axle, offset ) );
+					b3Vec3 p0 = Add3( Add3( Scale( u, r * cmath_cosf( a0 ) ), Scale( n, r * cmath_sinf( a0 ) ) ),
+									  Scale( axle, offset ) );
+					b3Vec3 p1 = Add3( Add3( Scale( u, r * cmath_cosf( a1 ) ), Scale( n, r * cmath_sinf( a1 ) ) ),
+									  Scale( axle, offset ) );
 
 					float* out = verts + used * 3;
 					out[0] = (float)t.p.x + p0.x;

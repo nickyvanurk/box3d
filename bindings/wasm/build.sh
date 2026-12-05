@@ -23,6 +23,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 REPO="$(cd "$ROOT/../.." && pwd)"
+# The simulation's transcendentals (sin, cos, exp, ...): never libm, whose last
+# bit differs by platform. The same algorithms as src/kernel/cmath.ts.
+CMATH="$REPO/native/cmath"
 OUT="${1:-$HERE/dist}"
 EMSDK_DIR="${EMSDK_DIR:-$HOME/emsdk}"
 EMCC_VERSION="6.0.6"
@@ -74,6 +77,8 @@ EXPORTS='[
 	"_b3w_vehicle_debug_draw","_b3w_vehicle_awake_wheels","_b3w_vehicle_wheel_speeds","_b3w_vehicle_wheel_sleep","_b3w_body_sleep_state",
 	"_b3w_vehicle_place_wheels","_b3w_vehicle_carry_wheels","_b3w_vehicle_footing",
 	"_b3w_vehicle_set_anti_squat","_b3w_set_surface","_b3w_vehicle_wheel_surface",
+	"_cmath_sin","_cmath_cos","_cmath_tan","_cmath_atan","_cmath_atan2","_cmath_asin","_cmath_acos",
+	"_cmath_exp","_cmath_log","_cmath_pow","_cmath_hypot4",
 	"_malloc","_free"
 ]'
 
@@ -89,10 +94,13 @@ emcc \
 	-O3 -flto \
 	$1 \
 	-DNDEBUG \
+	-ffp-contract=off \
 	-std=gnu17 \
 	-I"$ROOT/include" \
 	-I"$ROOT/src" \
+	-I"$CMATH" \
 	"$ROOT"/src/*.c \
+	"$CMATH/cmath.c" \
 	"$HERE/shim.c" \
 	"$HERE/vehicle.c" \
 	-o "$2/box3d.mjs" \
