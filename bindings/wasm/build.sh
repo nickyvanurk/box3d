@@ -7,25 +7,37 @@
 #   box3d-scalar.wasm   the same engine without SIMD, for browsers that refuse
 #                       the v128 opcodes; the consumer picks one at load
 #   box3d.mjs           emscripten's loader glue, shared by both
-#   build.json          which source produced them
+#   build.json          the manifest: a hash of the sources and the emcc behind them
 #
-# Consumers commit those artifacts rather than running this script, so that a
-# checkout builds with nothing but npm. `build.json` is what makes that
-# honest — it records the fork commit and compiler version behind the binary,
-# so a shipped artifact can always be traced back to source.
+# The game commits those artifacts rather than running this script, so that a
+# checkout builds with nothing but npm (`npm run box3d:build` writes them into
+# src/platform/box3d). `build.json` is what makes that honest: it records the
+# hash of every source the binary was built from (scripts/box3d-manifest.mts),
+# and src/test/architecture/wasm-matches-sources.test.ts refuses a tree whose
+# sources no longer hash to it — a C change committed without a rebuild.
 #
-# Requires emsdk at $EMSDK_DIR (default ~/dev/emsdk).
+# Requires emsdk $EMCC_VERSION at $EMSDK_DIR (default ~/emsdk). The version is
+# pinned because the build is byte-reproducible only on one compiler.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
+REPO="$(cd "$ROOT/../.." && pwd)"
 OUT="${1:-$HERE/dist}"
-EMSDK_DIR="${EMSDK_DIR:-$HOME/dev/emsdk}"
+EMSDK_DIR="${EMSDK_DIR:-$HOME/emsdk}"
+EMCC_VERSION="6.0.6"
 
 # shellcheck disable=SC1091
 source "$EMSDK_DIR/emsdk_env.sh" >/dev/null 2>&1
 
+FOUND="$(emcc --version | head -1 | sed 's/.*replacement + linker emulating GNU ld) //;s/ .*//')"
+if [ "$FOUND" != "$EMCC_VERSION" ]; then
+	echo "build.sh: emcc $FOUND at $EMSDK_DIR; the committed wasm is built with $EMCC_VERSION" >&2
+	exit 1
+fi
+
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 EXPORTS='[
 	"_b3w_create_world","_b3w_destroy_world","_b3w_step",
@@ -109,32 +121,9 @@ if ! cmp -s "$OUT/box3d.mjs" "$SCALAR/box3d.mjs"; then
 fi
 cp "$SCALAR/box3d.wasm" "$OUT/box3d-scalar.wasm"
 
-# Provenance or nothing. Built outside a checkout — from a `git archive` tarball,
-# say — `rev-parse` writes an empty commit and the `status` test sees no changes,
-# so the file claims `"dirty": false` while recording no source at all. That is
-# worse than refusing: it is the one field a reader trusts to trace a binary back.
-# `BUILD_COMMIT` is the escape hatch, and it exists for one real job: verifying a
-# shipped binary by building the same revision from a `git archive` tarball and
-# comparing hashes. That tarball has no `.git`, so without this the check the
-# guard protects would be the check the guard prevents.
-COMMIT="${BUILD_COMMIT:-}"
-if [ -z "$COMMIT" ] && ! COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
-	COMMIT=""
-fi
-if [ -z "$COMMIT" ]; then
-	echo "build.sh: $ROOT is not a git checkout and BUILD_COMMIT is unset, so the" >&2
-	echo "          artifact cannot record what produced it. Pass BUILD_COMMIT=<sha>." >&2
-	exit 1
-fi
-
-cat > "$OUT/build.json" <<EOF
-{
-	"source": "$(git -C "$ROOT" remote get-url origin 2>/dev/null || echo unknown)",
-	"commit": "$COMMIT",
-	"dirty": $(test -n "${BUILD_COMMIT:-}" && echo false || { test -n "$(git -C "$ROOT" status --porcelain)" && echo true || echo false; }),
-	"emcc": "$(emcc --version | head -1 | sed 's/.*replacement + linker emulating GNU ld) //;s/ .*//')"
-}
-EOF
+# Provenance from the files themselves, not from git: the shared tree is never
+# clean, so a commit and a dirty flag would describe somebody else's edits.
+(cd "$REPO" && npx --no-install tsx scripts/box3d-manifest.mts "$OUT" "$EMCC_VERSION")
 
 echo "built into $OUT:"
 ls -la "$OUT"
