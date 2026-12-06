@@ -3843,6 +3843,52 @@ void b3w_vehicle_disarm_world( b3WorldId world )
 }
 
 /**
+ * Put the wheels back on a chassis that the step's continuous collision pulled
+ * back, called as a world's step completes.
+ *
+ * A chassis fast enough to tunnel is swept, and on a hit Box3D moves it back to
+ * the moment of impact (`b3SolveContinuous`). Its joints are not consulted: the
+ * wheel bodies, which touch nothing and so are never swept, stay where the
+ * solver left them, a fraction of the tick's travel ahead of their mounts.
+ * Measured on a car into a crate at 17 m/s: 0.31 m, for two ticks, until the
+ * joint pulled them in — drawn as the wheels leaving the car on every hard hit.
+ *
+ * Each wheel goes back onto the line its joint holds it to, at the travel it
+ * had along it. Its velocity stays: the impact changed no velocity either, the
+ * next step's contact does that. A step with no impact changes nothing here.
+ */
+void b3w_vehicle_settle_world( b3WorldId world )
+{
+	uint32_t stepped = b3StoreWorldId( world );
+
+	for ( int i = 0; i < g_vehicleSlots; i++ )
+	{
+		Vehicle* v = g_vehicles[i];
+		if ( !IsVehicleLive( v ) || b3StoreWorldId( v->world ) != stepped || !b3Body_HadTimeOfImpact( v->chassis ) )
+		{
+			continue;
+		}
+
+		b3WorldTransform chassis = b3Body_GetTransform( v->chassis );
+		for ( int j = 0; j < v->wheelCount; j++ )
+		{
+			Wheel* w = &v->wheels[j];
+			if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+			{
+				continue;
+			}
+
+			b3WorldTransform t = b3Body_GetTransform( w->body );
+			b3Vec3 local = b3InvRotateVector( chassis.q, SubPos( t.p, chassis.p ) );
+			float travel = b3Dot( Sub3( local, w->chassisConnectionPointCs ), w->directionCs );
+			travel = b3ClampFloat( travel, 0.0f, w->suspensionRestLength + w->maxSuspensionTravel );
+			b3Vec3 onLine = Add3( w->chassisConnectionPointCs, Scale( w->directionCs, travel ) );
+			b3Body_SetTransform( w->body, AddPosVec( chassis.p, b3RotateVector( chassis.q, onLine ) ), t.q );
+		}
+	}
+}
+
+/**
  * Release every vehicle belonging to a world, called as that world is destroyed.
  *
  * A vehicle holds a chassis id and nothing owns it but this registry, so without

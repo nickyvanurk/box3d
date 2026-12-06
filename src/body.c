@@ -2359,6 +2359,18 @@ bool b3Body_IsBullet( b3BodyId bodyId )
 	return ( body->flags & b3_isBullet ) != 0;
 }
 
+bool b3Body_HadTimeOfImpact( b3BodyId bodyId )
+{
+	b3World* world = b3GetWorld( bodyId.world0 );
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+
+	// The sim's flag, not the body's: `b3FinalizeBodiesTask` copies the flags onto
+	// the body before the continuous solve sets this one, so the body's copy is a
+	// step late.
+	b3BodySim* sim = b3GetBodySim( world, body );
+	return ( sim->flags & b3_hadTimeOfImpact ) != 0;
+}
+
 void b3Body_AllowFastRotation(b3BodyId bodyId, bool flag)
 {
 	b3World* world = b3GetUnlockedWorld( bodyId.world0 );

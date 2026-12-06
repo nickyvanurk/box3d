@@ -752,6 +752,9 @@ B3_API void b3Body_SetBullet( b3BodyId bodyId, bool flag );
 /// Is this body a bullet?
 B3_API bool b3Body_IsBullet( b3BodyId bodyId );
 
+/// Did the last step's continuous collision pull this body back to a time of impact?
+B3_API bool b3Body_HadTimeOfImpact( b3BodyId bodyId );
+
 /// Allow this body to rotate fast. Useful for axially symmetric bodies, such as vehicle wheels.
 /// Normally rotation speed is clamped to improve CCD. However, this clamping is unnecessary for
 /// bodies that only rotate fast around an axis of symmetry.

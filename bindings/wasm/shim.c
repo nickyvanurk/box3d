@@ -833,6 +833,7 @@ void b3w_vehicle_substep( float h, void* context );
 void b3w_vehicle_substep( float h, void* context );
 void b3w_vehicle_destroy_world( b3WorldId world );
 void b3w_vehicle_disarm_world( b3WorldId world );
+void b3w_vehicle_settle_world( b3WorldId world );
 
 // --- world ---------------------------------------------------------------
 
@@ -967,6 +968,7 @@ void b3w_step( int handle, float timeStep, int subStepCount )
 
 	// The casts this step ran on are spent — see `b3w_vehicle_disarm_world`.
 	b3w_vehicle_disarm_world( world->id );
+	b3w_vehicle_settle_world( world->id );
 }
 
 // --- bodies --------------------------------------------------------------
