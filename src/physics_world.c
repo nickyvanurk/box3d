@@ -555,6 +555,11 @@ static inline void b3PrefetchContact( const b3Contact* contact )
 	b3Prefetch( p + 192 );
 }
 
+static bool b3QuatEqual( b3Quat a, b3Quat b )
+{
+	return a.v.x == b.v.x && a.v.y == b.v.y && a.v.z == b.v.z && a.s == b.s;
+}
+
 static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* context )
 {
 	b3TracyCZoneNC( collide_task, "Collide Task", b3_colorDodgerBlue, true );
@@ -699,10 +704,37 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 					// Minimize round-off
 					b3Vec3 dc = b3SubPos( bodySimB->center, bodySimA->center );
 
+					// The manifold is in world space, so a pair turning TOGETHER leaves it behind: the
+					// relative pose has not moved, so it is kept, but the faces it was taken from have
+					// turned. A block riding a tipping plank went on pressing straight down until the
+					// angular gate above tripped at 10 degrees: nothing could slide off a slope gentler
+					// than that, whatever its friction, and a block that held crept against stale
+					// anchors. So the normal and anchors are carried by the rotation the two bodies
+					// SHARE since the cache, the smaller of their two turns (what is left of the other
+					// is relative, which the gate bounds). A body that has not turned since the cache,
+					// static or rotation-locked, shares no turn, so its pairs are left exactly as they were.
+					b3Matrix3 carry = b3Mat3_identity;
+					bool carries = b3QuatEqual( transformA.q, contact->cachedRotationA ) == false &&
+								   b3QuatEqual( transformB.q, contact->cachedRotationB ) == false;
+					if ( carries )
+					{
+						b3Quat shared = b3AbsFloat( dqA.s ) >= b3AbsFloat( dqB.s ) ? dqA : dqB;
+						carry = b3MakeMatrixFromQuat( b3MulQuat( shared, b3Conjugate( contact->carriedRotation ) ) );
+						contact->carriedRotation = shared;
+
+						// The carried anchors already hold the shared turn; separation needs the rest.
+						matrixA = b3MakeMatrixFromQuat( b3MulQuat( dqA, b3Conjugate( shared ) ) );
+						matrixB = b3MakeMatrixFromQuat( b3MulQuat( dqB, b3Conjugate( shared ) ) );
+					}
+
 					int manifoldCount = contact->manifoldCount;
 					for ( int manifoldIndex = 0; manifoldIndex < manifoldCount; ++manifoldIndex )
 					{
 						b3Manifold* manifold = contact->manifolds + manifoldIndex;
+						if ( carries )
+						{
+							manifold->normal = b3Normalize( b3MulMV( carry, manifold->normal ) );
+						}
 						b3Vec3 normal = manifold->normal;
 
 						int pointCount = manifold->pointCount;
@@ -710,6 +742,11 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 						{
 							// Keep anchors but update separation, same as sub-stepping. This eliminates jitter.
 							b3ManifoldPoint* mp = manifold->points + pointIndex;
+							if ( carries )
+							{
+								mp->anchorA = b3MulMV( carry, mp->anchorA );
+								mp->anchorB = b3MulMV( carry, mp->anchorB );
+							}
 							b3Vec3 rA = b3MulMV( matrixA, mp->anchorA );
 							b3Vec3 rB = b3MulMV( matrixB, mp->anchorB );
 							b3Vec3 dp = b3Add( dc, b3Sub( rB, rA ) );
@@ -736,6 +773,7 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		// Caching for contact recycling.
 		contact->cachedRotationA = transformA.q;
 		contact->cachedRotationB = transformB.q;
+		contact->carriedRotation = b3Quat_identity;
 		contact->cachedRelativePose = b3InvMulWorldTransforms( transformA, transformB );
 		contact->flags |= b3_relativeTransformValid;
 

@@ -141,6 +141,9 @@ typedef struct b3Contact
 	b3Quat cachedRotationB;
 	b3Transform cachedRelativePose;
 
+	// The rotation both bodies shared since the cache that the manifold has been carried by.
+	b3Quat carriedRotation;
+
 	// Mixed friction and restitution
 	float friction;
 
