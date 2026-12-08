@@ -629,6 +629,9 @@ typedef struct
 	float chassisMassAsLeft;
 	/** This vehicle's slot, so a tyre shape can name its wheel. */
 	int handle;
+	/** Placed from the network, as its chassis is (`b3w_set_body_placed`): its
+	 *  tyres solve no contact with another placed body. */
+	bool placed;
 	/**
 	 * The machine's collision filter, which its tyres and treads wear: STATED by
 	 * the host at creation, never read off a chassis shape.
@@ -4216,6 +4219,83 @@ void b3w_vehicle_set_velocity( int handle, float vx, float vy, float vz, float w
 		b3Vec3 arm = SubPos( b3Body_GetPosition( w->body ), b3Body_GetPosition( v->chassis ) );
 		b3Body_SetLinearVelocity( w->body, Add3( linear, b3Cross( angular, arm ) ) );
 	}
+}
+
+/**
+ * Change every wheel body's velocity by one rigid change: linear `dv` at the
+ * point `about`, turning `dw` faster. A wheel keeps what the solver gave it and
+ * gains the same change as the body it rides, so a change of zero leaves it
+ * exactly as it was.
+ */
+void b3w_vehicle_add_wheel_velocity( int handle, float dvx, float dvy, float dvz, float dwx, float dwy, float dwz,
+									 double ax, double ay, double az )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+
+	b3Vec3 dv = { dvx, dvy, dvz };
+	b3Vec3 dw = { dwx, dwy, dwz };
+	b3Pos about = { ax, ay, az };
+	for ( int i = 0; i < v->wheelCount; i++ )
+	{
+		Wheel* w = &v->wheels[i];
+		if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+		{
+			continue;
+		}
+		b3Vec3 arm = SubPos( b3Body_GetWorldCenter( w->body ), about );
+		b3Body_SetLinearVelocity( w->body, Add3( b3Body_GetLinearVelocity( w->body ), Add3( dv, b3Cross( dw, arm ) ) ) );
+		b3Body_SetAngularVelocity( w->body, Add3( b3Body_GetAngularVelocity( w->body ), dw ) );
+	}
+}
+
+/**
+ * Mark the vehicle's wheels placed from the network, beside its chassis
+ * (`b3w_set_body_placed`). A wheel body is the vehicle's own, with no slot of
+ * the world's to carry the flag, so the vehicle carries it for its tyres.
+ */
+void b3w_vehicle_set_placed( int handle, int on )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+	v->placed = on != 0;
+}
+
+/** Defined for shim.c's pre-solve: is this the tyre of a placed vehicle? */
+bool b3w_tyre_is_placed( b3ShapeId shapeId )
+{
+	Vehicle* v = NULL;
+	return TyreWheel( shapeId, &v ) != NULL && v->placed;
+}
+
+/** Wheel `index`'s body velocity into `out`: linear x, y, z then angular x, y, z. 0 when it has no body. */
+int b3w_vehicle_wheel_body_velocity( int handle, int index, float* out )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) || index < 0 || index >= v->wheelCount )
+	{
+		return 0;
+	}
+	Wheel* w = &v->wheels[index];
+	if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+	{
+		return 0;
+	}
+	b3Vec3 l = b3Body_GetLinearVelocity( w->body );
+	b3Vec3 a = b3Body_GetAngularVelocity( w->body );
+	out[0] = l.x;
+	out[1] = l.y;
+	out[2] = l.z;
+	out[3] = a.x;
+	out[4] = a.y;
+	out[5] = a.z;
+	return 1;
 }
 
 void b3w_vehicle_set_owner( int handle, unsigned int owner )

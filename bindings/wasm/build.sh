@@ -76,6 +76,7 @@ EXPORTS='[
 	"_b3w_vehicle_set_wheel_inertia","_b3w_vehicle_set_wheel_spin","_b3w_vehicle_set_wheel_mass",
 	"_b3w_vehicle_debug_draw","_b3w_vehicle_awake_wheels","_b3w_vehicle_wheel_speeds","_b3w_vehicle_wheel_sleep","_b3w_body_sleep_state",
 	"_b3w_vehicle_place_wheels","_b3w_vehicle_carry_wheels","_b3w_vehicle_footing",
+	"_b3w_vehicle_add_wheel_velocity","_b3w_vehicle_wheel_body_velocity","_b3w_vehicle_set_placed",
 	"_b3w_vehicle_set_anti_squat","_b3w_set_surface","_b3w_vehicle_wheel_surface",
 	"_cmath_sin","_cmath_cos","_cmath_tan","_cmath_atan","_cmath_atan2","_cmath_asin","_cmath_acos",
 	"_cmath_exp","_cmath_log","_cmath_pow","_cmath_hypot4",

@@ -3057,6 +3057,8 @@ int b3w_tyre_presolve( b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos point, b3Ve
 
 /** Defined in vehicle.c: is this a vehicle's tyre? Nothing stands on, picks or places onto one. */
 bool b3w_is_tyre( b3ShapeId shapeId );
+/** Defined in vehicle.c: is this the tyre of a vehicle placed from the network? */
+bool b3w_tyre_is_placed( b3ShapeId shapeId );
 /** Defined in vehicle.c: a tyre never pairs with terrain. */
 bool b3w_tyre_should_pair( b3ShapeId shapeIdA, b3ShapeId shapeIdB );
 
@@ -3143,7 +3145,11 @@ static bool PreSolveDetectOnly( b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos po
 	int a = BodyIndexOfShape( shapeIdA );
 	int b = BodyIndexOfShape( shapeIdB );
 
-	if ( a >= 0 && b >= 0 && a < world->bodySlotCount && b < world->bodySlotCount && world->placed[a] && world->placed[b] )
+	// A placed machine's tyres are placed with it: their wheel bodies have no
+	// slot of their own (`b3w_vehicle_set_placed`).
+	bool aPlaced = ( a >= 0 && a < world->bodySlotCount && world->placed[a] ) || b3w_tyre_is_placed( shapeIdA );
+	bool bPlaced = ( b >= 0 && b < world->bodySlotCount && world->placed[b] ) || b3w_tyre_is_placed( shapeIdB );
+	if ( aPlaced && bPlaced )
 	{
 		return false;
 	}
