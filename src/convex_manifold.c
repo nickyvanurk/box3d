@@ -205,8 +205,7 @@ static b3SeparatingAxis b3QueryEdgeDirectionHullAndCapsule( const b3HullData* hu
 
 // Reduce the manifold points to a maximum of 4 points.
 // Note: this modifies the input point array to improve performance
-static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3LocalManifoldPoint* points, int count,
-									float speculativeDistance )
+static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3LocalManifoldPoint* points, int count )
 {
 	if ( capacity < 4 )
 	{
@@ -226,8 +225,8 @@ static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3L
 
 	b3Vec3 normal = manifold->normal;
 	// float linearSlop = B3_LINEAR_SLOP;
-	// A spacing between points, so it stays the default when the pair looks further ahead.
-	float tolSqr = B3_SPECULATIVE_DISTANCE * B3_SPECULATIVE_DISTANCE;
+	float speculativeDistance = B3_SPECULATIVE_DISTANCE;
+	float tolSqr = speculativeDistance * speculativeDistance;
 
 	// This bias is very important for contact point consistency across time steps.
 	// It creates a pecking order to avoid flickering between candidates with similar scores.
@@ -373,12 +372,6 @@ static void b3ReduceManifoldPoints( b3LocalManifold* manifold, int capacity, b3L
 void b3CollideSpheres( b3LocalManifold* manifold, int capacity, const b3Sphere* sphereA, const b3Sphere* sphereB,
 					   b3Transform transformBtoA )
 {
-	b3CollideSpheresWithin( manifold, capacity, sphereA, sphereB, transformBtoA, 0.0f );
-}
-
-void b3CollideSpheresWithin( b3LocalManifold* manifold, int capacity, const b3Sphere* sphereA, const b3Sphere* sphereB,
-							 b3Transform transformBtoA, float speculativeDistance )
-{
 	if ( capacity == 0 )
 	{
 		return;
@@ -391,9 +384,8 @@ void b3CollideSpheresWithin( b3LocalManifold* manifold, int capacity, const b3Sp
 	float totalRadius = sphereA->radius + sphereB->radius;
 	b3Vec3 offset = b3Sub( center2, center1 );
 	float distanceSq = b3LengthSquared( offset );
-	float reach = totalRadius + speculativeDistance;
 
-	if ( distanceSq > reach * reach )
+	if ( distanceSq > totalRadius * totalRadius )
 	{
 		// We found a separating axis
 		return;
@@ -424,12 +416,6 @@ void b3CollideSpheresWithin( b3LocalManifold* manifold, int capacity, const b3Sp
 void b3CollideCapsuleAndSphere( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA, const b3Sphere* sphereB,
 								b3Transform transformBtoA )
 {
-	b3CollideCapsuleAndSphereWithin( manifold, capacity, capsuleA, sphereB, transformBtoA, 0.0f );
-}
-
-void b3CollideCapsuleAndSphereWithin( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA,
-									  const b3Sphere* sphereB, b3Transform transformBtoA, float speculativeDistance )
-{
 	manifold->pointCount = 0;
 
 	if ( capacity < 1 )
@@ -447,9 +433,8 @@ void b3CollideCapsuleAndSphereWithin( b3LocalManifold* manifold, int capacity, c
 	b3Vec3 closestPoint = b3PointToSegmentDistance( center1, center2, center );
 	b3Vec3 offset = b3Sub( center, closestPoint );
 	float distanceSq = b3LengthSquared( offset );
-	float reach = totalRadius + speculativeDistance;
 
-	if ( distanceSq > reach * reach )
+	if ( distanceSq > totalRadius * totalRadius )
 	{
 		// We found a separating axis
 		return;
@@ -480,12 +465,6 @@ void b3CollideCapsuleAndSphereWithin( b3LocalManifold* manifold, int capacity, c
 void b3CollideHullAndSphere( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Sphere* sphereB,
 							 b3Transform transformBtoA, b3SimplexCache* cache )
 {
-	b3CollideHullAndSphereWithin( manifold, capacity, hullA, sphereB, transformBtoA, cache, B3_SPECULATIVE_DISTANCE );
-}
-
-void b3CollideHullAndSphereWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Sphere* sphereB,
-								   b3Transform transformBtoA, b3SimplexCache* cache, float speculativeDistance )
-{
 	manifold->pointCount = 0;
 
 	if ( capacity == 0 )
@@ -494,6 +473,8 @@ void b3CollideHullAndSphereWithin( b3LocalManifold* manifold, int capacity, cons
 	}
 
 	b3Vec3 center = b3TransformPoint( transformBtoA, sphereB->center );
+
+	const float speculativeDistance = B3_SPECULATIVE_DISTANCE;
 
 	// Work in shapeA coordinates
 
@@ -582,12 +563,6 @@ void b3CollideHullAndSphereWithin( b3LocalManifold* manifold, int capacity, cons
 void b3CollideCapsules( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA, const b3Capsule* capsuleB,
 						b3Transform transformBtoA )
 {
-	b3CollideCapsulesWithin( manifold, capacity, capsuleA, capsuleB, transformBtoA, B3_SPECULATIVE_DISTANCE );
-}
-
-void b3CollideCapsulesWithin( b3LocalManifold* manifold, int capacity, const b3Capsule* capsuleA, const b3Capsule* capsuleB,
-							  b3Transform transformBtoA, float speculativeDistance )
-{
 	manifold->pointCount = 0;
 
 	if ( capacity < 2 )
@@ -602,7 +577,7 @@ void b3CollideCapsulesWithin( b3LocalManifold* manifold, int capacity, const b3C
 	b3Vec3 centerB2 = b3TransformPoint( transformBtoA, capsuleB->center2 );
 
 	float radius = capsuleA->radius + capsuleB->radius;
-	float maxDistance = radius + speculativeDistance;
+	float maxDistance = radius + B3_SPECULATIVE_DISTANCE;
 
 	b3SegmentDistanceResult result = b3SegmentDistance( centerA1, centerA2, centerB1, centerB2 );
 	b3Vec3 offset = b3Sub( result.point2, result.point1 );
@@ -730,7 +705,7 @@ void b3CollideCapsulesWithin( b3LocalManifold* manifold, int capacity, const b3C
 }
 
 static bool b3BuildHullFaceAndCapsuleContact( b3LocalManifold* manifold, const b3HullData* hullA, const b3Capsule* capsuleB,
-											  b3Transform transformBtoA, b3SeparatingAxis query, float speculativeDistance )
+											  b3Transform transformBtoA, b3SeparatingAxis query )
 {
 	// Work in shapeA coordinates
 	const b3Plane* planes = b3GetHullPlanes( hullA );
@@ -755,6 +730,7 @@ static bool b3BuildHullFaceAndCapsuleContact( b3LocalManifold* manifold, const b
 
 	float distance1 = b3PlaneSeparation( refPlane, segmentB[0].position );
 	float distance2 = b3PlaneSeparation( refPlane, segmentB[1].position );
+	const float speculativeDistance = B3_SPECULATIVE_DISTANCE;
 
 	if ( distance1 <= speculativeDistance || distance2 <= speculativeDistance )
 	{
@@ -833,12 +809,6 @@ static bool b3BuildHullAndCapsuleEdgeContact( b3LocalManifold* manifold, int cap
 void b3CollideHullAndCapsule( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Capsule* capsuleB,
 							  b3Transform transformBtoA, b3SimplexCache* cache )
 {
-	b3CollideHullAndCapsuleWithin( manifold, capacity, hullA, capsuleB, transformBtoA, cache, B3_SPECULATIVE_DISTANCE );
-}
-
-void b3CollideHullAndCapsuleWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3Capsule* capsuleB,
-									b3Transform transformBtoA, b3SimplexCache* cache, float speculativeDistance )
-{
 	manifold->pointCount = 0;
 
 	if ( capacity < 2 )
@@ -854,6 +824,7 @@ void b3CollideHullAndCapsuleWithin( b3LocalManifold* manifold, int capacity, con
 	distanceInput.useRadii = false;
 
 	b3DistanceOutput distanceOutput = b3ShapeDistance( &distanceInput, cache, NULL, 0 );
+	const float speculativeDistance = B3_SPECULATIVE_DISTANCE;
 
 	if ( distanceOutput.distance > capsuleB->radius + speculativeDistance )
 	{
@@ -949,7 +920,7 @@ void b3CollideHullAndCapsuleWithin( b3LocalManifold* manifold, int capacity, con
 
 	// Create face contact
 	float faceSeparation = faceQuery.separation - capsuleB->radius;
-	b3BuildHullFaceAndCapsuleContact( manifold, hullA, capsuleB, transformBtoA, faceQuery, speculativeDistance );
+	b3BuildHullFaceAndCapsuleContact( manifold, hullA, capsuleB, transformBtoA, faceQuery );
 	B3_VALIDATE( manifold->pointCount == 0 || manifold->pointCount == 2 );
 	if ( manifold->pointCount == 2 )
 	{
@@ -1013,7 +984,7 @@ static int b3BuildPolygon( b3ClipVertex* out, b3Transform transform, const b3Hul
 }
 
 static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-								 b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache, float speculativeDistance )
+								 b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache )
 {
 	B3_VALIDATE( query.type == b3_faceAxisA );
 	B3_VALIDATE( 0 <= query.indexA && query.indexA < hullA->faceCount );
@@ -1096,13 +1067,13 @@ static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const 
 		minSeparation = b3MinFloat( minSeparation, clipPoint->separation );
 	}
 
-	if ( minSeparation >= speculativeDistance )
+	if ( minSeparation >= B3_SPECULATIVE_DISTANCE )
 	{
 		*cache = (b3SATCache){ 0 };
 		return false;
 	}
 
-	b3ReduceManifoldPoints( manifold, capacity, points, pointCount, speculativeDistance );
+	b3ReduceManifoldPoints( manifold, capacity, points, pointCount );
 
 	// Save cache
 	cache->separation = minSeparation;
@@ -1114,7 +1085,7 @@ static bool b3BuildFaceAContact( b3LocalManifold* manifold, int capacity, const 
 }
 
 static bool b3BuildFaceBContact( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-								 b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache, float speculativeDistance )
+								 b3Transform transformBtoA, b3SeparatingAxis query, b3SATCache* cache )
 {
 	B3_VALIDATE( query.type == b3_faceAxisB );
 
@@ -1127,7 +1098,7 @@ static bool b3BuildFaceBContact( b3LocalManifold* manifold, int capacity, const 
 		.type = b3_faceAxisA,
 	};
 
-	bool touching = b3BuildFaceAContact( manifold, capacity, hullB, hullA, transformAtoB, flippedQuery, cache, speculativeDistance );
+	bool touching = b3BuildFaceAContact( manifold, capacity, hullB, hullA, transformAtoB, flippedQuery, cache );
 	if ( touching == false )
 	{
 		*cache = (b3SATCache){ 0 };
@@ -1331,14 +1302,10 @@ static inline void b3GetSupportWide( b3Vec3 normal, const float* vx, const float
 // See his article: https://cairno.substack.com/p/improvements-to-the-separating-axis
 b3AxisQuery b3ComputeSeparatingAxis( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn )
 {
-	return b3ComputeSeparatingAxisWithin( hullA, hullB, xfB, earlyReturn, B3_SPECULATIVE_DISTANCE );
-}
-
-b3AxisQuery b3ComputeSeparatingAxisWithin( const b3HullData* hullA, const b3HullData* hullB, b3Transform xfB, bool earlyReturn,
-										   float speculativeDistance )
-{
 	b3Matrix3 R = b3MakeMatrixFromQuat( xfB.q );
 	b3Matrix3 invR = b3Transpose( R );
+
+	float speculativeDistance = B3_SPECULATIVE_DISTANCE;
 
 	b3AxisQuery res = {
 		.faceA =
@@ -1805,8 +1772,8 @@ b3AxisQuery b3ComputeSeparatingAxisWithin( const b3HullData* hullA, const b3Hull
 
 #if B3_SIMD_COLLIDE_HULLS == 1
 
-void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-						   b3Transform transformBtoA, b3SATCache* cache, float speculativeDistance )
+void b3CollideHulls( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
+					 b3Transform transformBtoA, b3SATCache* cache )
 {
 	manifold->pointCount = 0;
 
@@ -1816,6 +1783,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 	}
 
 	// Work in shapeA coordinates
+	float speculativeDistance = B3_SPECULATIVE_DISTANCE;
 
 	float linearSlop = B3_LINEAR_SLOP;
 	const b3HullHalfEdge* edgesA = b3GetHullEdges( hullA );
@@ -1863,7 +1831,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 			faceQuery.type = b3_faceAxisA;
 
 			b3SATCache localCache = { 0 };
-			bool touching = b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache, speculativeDistance );
+			bool touching = b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
 			if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
 			{
 				// Cache hit, contact points generated
@@ -1902,7 +1870,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 			faceQuery.type = b3_faceAxisB;
 
 			b3SATCache localCache = { 0 };
-			bool touching = b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache, speculativeDistance );
+			bool touching = b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
 			if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
 			{
 				// Cache hit, contact points generated
@@ -1993,25 +1961,25 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 			// This case is for testing
 		case b3_manualFaceAxisA:
 		{
-			b3AxisQuery axisQuery = b3ComputeSeparatingAxisWithin( hullA, hullB, transformBtoA, false, speculativeDistance );
+			b3AxisQuery axisQuery = b3ComputeSeparatingAxis( hullA, hullB, transformBtoA, false );
 			b3SeparatingAxis faceQuery = axisQuery.faceA;
-			b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache, speculativeDistance );
+			b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache );
 			return;
 		}
 
 			// This case is for testing
 		case b3_manualFaceAxisB:
 		{
-			b3AxisQuery axisQuery = b3ComputeSeparatingAxisWithin( hullA, hullB, transformBtoA, false, speculativeDistance );
+			b3AxisQuery axisQuery = b3ComputeSeparatingAxis( hullA, hullB, transformBtoA, false );
 			b3SeparatingAxis faceQuery = axisQuery.faceB;
-			b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache, speculativeDistance );
+			b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache );
 			return;
 		}
 
 			// This case is for testing
 		case b3_manualEdgePairAxis:
 		{
-			b3AxisQuery axisQuery = b3ComputeSeparatingAxisWithin( hullA, hullB, transformBtoA, false, speculativeDistance );
+			b3AxisQuery axisQuery = b3ComputeSeparatingAxis( hullA, hullB, transformBtoA, false );
 			b3SeparatingAxis edgeQuery = axisQuery.edge;
 			if ( edgeQuery.indexA != B3_NULL_INDEX )
 			{
@@ -2028,7 +1996,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 	manifold->pointCount = 0;
 	*cache = (b3SATCache){ 0 };
 
-	b3AxisQuery axisQuery = b3ComputeSeparatingAxisWithin( hullA, hullB, transformBtoA, true, speculativeDistance );
+	b3AxisQuery axisQuery = b3ComputeSeparatingAxis( hullA, hullB, transformBtoA, true );
 
 	if ( axisQuery.separatedFeature != b3_invalidAxis )
 	{
@@ -2070,7 +2038,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 		B3_VALIDATE( 0 <= faceQuery.indexB && faceQuery.indexB < hullB->vertexCount );
 
 		// Face contact A
-		b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache, speculativeDistance );
+		b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache );
 
 		B3_VALIDATE( cache->indexA < hullA->faceCount );
 		B3_VALIDATE( cache->indexB < hullB->vertexCount );
@@ -2082,7 +2050,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 		B3_VALIDATE( 0 <= faceQuery.indexB && faceQuery.indexB < hullB->faceCount );
 
 		// Face contact B
-		b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache, speculativeDistance );
+		b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, cache );
 
 		B3_VALIDATE( cache->indexA < hullA->vertexCount );
 		B3_VALIDATE( cache->indexB < hullB->faceCount );
@@ -2311,8 +2279,8 @@ static b3EdgeQuery b3QueryEdgeDirections( const b3HullData* hullA, const b3HullD
 	};
 }
 
-void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-						   b3Transform transformBtoA, b3SATCache* cache, float speculativeDistance )
+void b3CollideHulls( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
+					 b3Transform transformBtoA, b3SATCache* cache )
 {
 	manifold->pointCount = 0;
 
@@ -2322,6 +2290,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 	}
 
 	// Work in shapeA coordinates
+	float speculativeDistance = B3_SPECULATIVE_DISTANCE;
 
 	float linearSlop = B3_LINEAR_SLOP;
 	const b3HullHalfEdge* edgesA = b3GetHullEdges( hullA );
@@ -2365,7 +2334,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 				faceQuery.vertexIndex = vertexIndex;
 
 				b3SATCache localCache = { 0 };
-				bool touching = b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache, speculativeDistance );
+				bool touching = b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
 				if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
 				{
 					// Cache hit, contact points generated
@@ -2401,7 +2370,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 				faceQuery.vertexIndex = vertexIndex;
 
 				b3SATCache localCache = { 0 };
-				bool touching = b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache, speculativeDistance );
+				bool touching = b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
 				if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
 				{
 					// Cache hit, contact points generated
@@ -2488,7 +2457,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 		case b3_manualFaceAxisA:
 		{
 			b3FaceQuery faceQueryA = b3QueryFaceDirections( hullA, hullB, transformBtoA );
-			b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryA, cache, speculativeDistance );
+			b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryA, cache );
 			return;
 		}
 
@@ -2496,7 +2465,7 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 		case b3_manualFaceAxisB:
 		{
 			b3FaceQuery faceQueryB = b3QueryFaceDirections( hullB, hullA, b3InvertTransform( transformBtoA ) );
-			b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryB, cache, speculativeDistance );
+			b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryB, cache );
 			return;
 		}
 
@@ -2567,12 +2536,12 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 	if ( faceSeparationB > faceSeparationA + 0.5f * linearSlop )
 	{
 		// Face contact B
-		b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryB, cache, speculativeDistance );
+		b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryB, cache );
 	}
 	else
 	{
 		// Face contact A
-		b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryA, cache, speculativeDistance );
+		b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQueryA, cache );
 	}
 
 	if ( edgeQuery.indexA == B3_NULL_INDEX )
@@ -2617,9 +2586,3 @@ void b3CollideHullsWithin( b3LocalManifold* manifold, int capacity, const b3Hull
 }
 
 #endif
-
-void b3CollideHulls( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-					 b3Transform transformBtoA, b3SATCache* cache )
-{
-	b3CollideHullsWithin( manifold, capacity, hullA, hullB, transformBtoA, cache, B3_SPECULATIVE_DISTANCE );
-}

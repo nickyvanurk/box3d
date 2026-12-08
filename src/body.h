@@ -217,23 +217,6 @@ typedef struct b3BodySim
 
 	// b3BodyFlags
 	uint32_t flags;
-
-	// What the continuous sweep stopped this body against, read only while
-	// b3_hadTimeOfImpact is set: the body it hit when that body can move (its
-	// id and generation, so a body that reuses the id is not matched), and how
-	// far the pair's next manifold must look ahead. A sweep moves a body back
-	// to the touch with its velocity kept and exchanges no momentum, so
-	// against a target that moves on, the next step starts a gap apart: what
-	// the target travels after the hit. That gap is beyond the speculative
-	// distance whenever the pair closes faster than it, no manifold forms, the
-	// sweep halts the body again, and a car pushing another car tailgates it
-	// for half a second. The next collide gives this pair a speculative margin
-	// of that travel plus the closing travel instead, so the discrete solver
-	// sees the contact coming and pushes. B3_NULL_INDEX after a hit on a
-	// static body.
-	int toiTargetId;
-	uint16_t toiTargetGeneration;
-	float toiLookAhead;
 } b3BodySim;
 
 // Get a validated body from a world using an id.

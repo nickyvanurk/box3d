@@ -569,8 +569,6 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 	b3Body* bodies = world->bodies.data;
 	b3BodySim* awakeSims = world->solverSets.data[b3_awakeSet].bodySims.data;
 	b3BodySim* staticSims = world->solverSets.data[b3_staticSet].bodySims.data;
-	b3BodyState* awakeStates = world->solverSets.data[b3_awakeSet].bodyStates.data;
-	float dt = stepContext->dt;
 
 	B3_ASSERT( startIndex < endIndex );
 
@@ -647,32 +645,6 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 
 		bool isFast = ( bodySimA->flags & b3_isFast ) || ( bodySimB->flags & b3_isFast );
 
-		// Two dynamic bodies look ahead by the step's relative travel on top of the
-		// default, so a pair meeting at a walking pace gets its manifold before it
-		// touches instead of a sweep that stops one dead. Capped at the broadphase
-		// margin: beyond it the pair may not exist yet, and the sweep takes over.
-		float pairSpeculativeDistance = speculativeDistance;
-		if ( bodyA->type == b3_dynamicBody && bodyB->type == b3_dynamicBody )
-		{
-			b3Vec3 vA = bodyA->setIndex == b3_awakeSet ? awakeStates[bodyA->localIndex].linearVelocity : b3Vec3_zero;
-			b3Vec3 vB = bodyB->setIndex == b3_awakeSet ? awakeStates[bodyB->localIndex].linearVelocity : b3Vec3_zero;
-			float travel = b3Length( b3Sub( vA, vB ) ) * dt;
-			pairSpeculativeDistance = b3MaxFloat( speculativeDistance, b3MinFloat( speculativeDistance + travel, B3_MAX_AABB_MARGIN ) );
-		}
-
-		// A pair whose last sweep stopped one body against the other looks ahead by the
-		// margin that sweep left (see b3BodySim::toiTargetId).
-		if ( ( bodySimA->flags & b3_hadTimeOfImpact ) && bodySimA->toiTargetId == shapeB->bodyId &&
-			 bodyB->generation == bodySimA->toiTargetGeneration )
-		{
-			pairSpeculativeDistance = b3MaxFloat( pairSpeculativeDistance, bodySimA->toiLookAhead );
-		}
-		if ( ( bodySimB->flags & b3_hadTimeOfImpact ) && bodySimB->toiTargetId == shapeA->bodyId &&
-			 bodyA->generation == bodySimB->toiTargetGeneration )
-		{
-			pairSpeculativeDistance = b3MaxFloat( pairSpeculativeDistance, bodySimB->toiLookAhead );
-		}
-
 		// These are used by the contact solver. If the contact is between an awake body
 		// and a sleeping body and the contact begins to touch, the these will be invalid
 		// but fixed when linked in the constraint graph.
@@ -683,8 +655,7 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		// Contact recycling optimization. Please cite this library if you use this optimization.
 		// This is inspired by persistent contact manifolds used in some physics engines, such as PhysX.
 		// However, this allows larger relative motion and has fewer tuning parameters (just one).
-		bool lookedFarEnough = pairSpeculativeDistance <= contact->cachedSpeculativeDistance;
-		if ( lookedFarEnough && ( isFast == false || isMeshContact == false ) && recycleDistance > 0.0f &&
+		if ( ( isFast == false || isMeshContact == false ) && recycleDistance > 0.0f &&
 			 ( contact->flags & b3_relativeTransformValid ) && ( contact->flags & b3_contactRecycleFlag ) )
 		{
 			float angleA = b3DotQuat( transformA.q, contact->cachedRotationA );
@@ -766,13 +737,11 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void* 
 		contact->cachedRotationA = transformA.q;
 		contact->cachedRotationB = transformB.q;
 		contact->cachedRelativePose = b3InvMulWorldTransforms( transformA, transformB );
-		contact->cachedSpeculativeDistance = pairSpeculativeDistance;
 		contact->flags |= b3_relativeTransformValid;
 
 		// This updates solid contacts
 		bool touching = b3UpdateContact( world, workerIndex, contact, shapeA, bodySimA->localCenter, transformA, shapeB,
-										 bodySimB->localCenter, transformB, isFast, pairSpeculativeDistance,
-										 taskContext->arena );
+										 bodySimB->localCenter, transformB, isFast, taskContext->arena );
 
 		int bucketIndex = b3MinInt( contact->manifoldCount, B3_CONTACT_MANIFOLD_COUNT_BUCKETS - 1 );
 		if ( bucketIndex > 0 )
