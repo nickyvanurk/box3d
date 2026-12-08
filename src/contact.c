@@ -478,7 +478,8 @@ void b3DestroyContact( b3World* world, b3Contact* contact, bool wakeBodies )
 }
 
 static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact* contact, const b3Shape* shapeA,
-									 b3WorldTransform xfA, const b3Shape* shapeB, b3WorldTransform xfB, b3Arena arena )
+									 b3WorldTransform xfA, const b3Shape* shapeB, b3WorldTransform xfB, float speculativeDistance,
+									 b3Arena arena )
 {
 	b3ShapeType typeA = shapeA->type;
 	b3ShapeType typeB = shapeB->type;
@@ -493,21 +494,28 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 
 	b3Transform transformBtoA = b3InvMulWorldTransforms( xfA, xfB );
 
+	// Upstream builds a sphere pair only once it overlaps; a pair given more than the
+	// default look-ahead (see b3CollideTask) looks ahead by all of it.
+	float sphereSpeculativeDistance = speculativeDistance > B3_SPECULATIVE_DISTANCE ? speculativeDistance : 0.0f;
+
 	if ( typeA == b3_sphereShape )
 	{
 		B3_ASSERT( typeB == b3_sphereShape );
-		b3CollideSpheres( &geomManifold, pointCapacity, &shapeA->sphere, &shapeB->sphere, transformBtoA );
+		b3CollideSpheresWithin( &geomManifold, pointCapacity, &shapeA->sphere, &shapeB->sphere, transformBtoA,
+								sphereSpeculativeDistance );
 	}
 	else if ( typeA == b3_capsuleShape )
 	{
 		if ( typeB == b3_sphereShape )
 		{
-			b3CollideCapsuleAndSphere( &geomManifold, pointCapacity, &shapeA->capsule, &shapeB->sphere, transformBtoA );
+			b3CollideCapsuleAndSphereWithin( &geomManifold, pointCapacity, &shapeA->capsule, &shapeB->sphere, transformBtoA,
+											 sphereSpeculativeDistance );
 		}
 		else
 		{
 			B3_ASSERT( typeB == b3_capsuleShape );
-			b3CollideCapsules( &geomManifold, pointCapacity, &shapeA->capsule, &shapeB->capsule, transformBtoA );
+			b3CollideCapsulesWithin( &geomManifold, pointCapacity, &shapeA->capsule, &shapeB->capsule, transformBtoA,
+									 speculativeDistance );
 		}
 	}
 	else
@@ -516,18 +524,19 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 
 		if ( typeB == b3_sphereShape )
 		{
-			b3CollideHullAndSphere( &geomManifold, pointCapacity, shapeA->hull, &shapeB->sphere, transformBtoA,
-									&cache->simplexCache );
+			b3CollideHullAndSphereWithin( &geomManifold, pointCapacity, shapeA->hull, &shapeB->sphere, transformBtoA,
+										  &cache->simplexCache, speculativeDistance );
 		}
 		else if ( typeB == b3_capsuleShape )
 		{
-			b3CollideHullAndCapsule( &geomManifold, pointCapacity, shapeA->hull, &shapeB->capsule, transformBtoA,
-									 &cache->simplexCache );
+			b3CollideHullAndCapsuleWithin( &geomManifold, pointCapacity, shapeA->hull, &shapeB->capsule, transformBtoA,
+										   &cache->simplexCache, speculativeDistance );
 		}
 		else
 		{
 			B3_ASSERT( typeB == b3_hullShape );
-			b3CollideHulls( &geomManifold, pointCapacity, shapeA->hull, shapeB->hull, transformBtoA, &cache->satCache );
+			b3CollideHullsWithin( &geomManifold, pointCapacity, shapeA->hull, shapeB->hull, transformBtoA, &cache->satCache,
+								  speculativeDistance );
 			world->taskContexts.data[workerIndex].satCallCount += 1;
 			world->taskContexts.data[workerIndex].satCacheHitCount += cache->satCache.hit;
 		}
@@ -613,10 +622,10 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 }
 
 static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA, b3WorldTransform xfA,
-								   b3Shape* shapeB, b3WorldTransform xfB, bool flip, b3Arena arena )
+								   b3Shape* shapeB, b3WorldTransform xfB, bool flip, float speculativeDistance, b3Arena arena )
 {
 	// Compute new manifold
-	bool touching = b3ComputeConvexManifold( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, arena );
+	bool touching = b3ComputeConvexManifold( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, speculativeDistance, arena );
 
 	if ( touching == false )
 	{
@@ -728,7 +737,7 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
 // Note: do not assume the shape AABBs are overlapping or are valid.
 bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Shape* shapeA, b3Vec3 localCenterA,
 					  b3WorldTransform xfA, b3Shape* shapeB, b3Vec3 localCenterB, b3WorldTransform xfB, bool isFast,
-					  b3Arena arena )
+					  float speculativeDistance, b3Arena arena )
 {
 	bool touching;
 
@@ -762,12 +771,12 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 			{
 				// Flip
 				bool flip = true;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, xfB, &childShapeA, xfA, flip, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, xfB, &childShapeA, xfA, flip, speculativeDistance, arena );
 			}
 			else
 			{
 				bool flip = false;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfA, shapeB, xfB, flip, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfA, shapeB, xfB, flip, speculativeDistance, arena );
 			}
 		}
 		else if ( child.type == b3_hullShape )
@@ -775,7 +784,7 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 			childShapeA.hull = child.hull;
 			b3WorldTransform xfChild = b3MulWorldTransforms( xfA, child.transform );
 			bool flip = false;
-			touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfChild, shapeB, xfB, flip, arena );
+			touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfChild, shapeB, xfB, flip, speculativeDistance, arena );
 		}
 		else if ( child.type == b3_meshShape )
 		{
@@ -806,12 +815,12 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 			{
 				// Flip
 				bool flip = true;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, xfB, &childShapeA, xfA, flip, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, shapeB, xfB, &childShapeA, xfA, flip, speculativeDistance, arena );
 			}
 			else
 			{
 				bool flip = false;
-				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfA, shapeB, xfB, flip, arena );
+				touching = b3UpdateConvexContact( world, workerIndex, contact, &childShapeA, xfA, shapeB, xfB, flip, speculativeDistance, arena );
 			}
 		}
 
@@ -852,7 +861,7 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
 	{
 		// Convex-vs-convex
 		bool flip = false;
-		touching = b3UpdateConvexContact( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, flip, arena );
+		touching = b3UpdateConvexContact( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, flip, speculativeDistance, arena );
 	}
 
 	if ( touching )

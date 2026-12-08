@@ -3702,6 +3702,11 @@ void b3w_body_set_owner( int handle, int body, unsigned int owner )
 	}
 
 	world->bodyOwner[body] = (uint32_t)owner;
+
+	// The engine's copy of which MACHINE a body is part of: bodies of different
+	// machines look ahead for each other. The player is tagged never-ground and
+	// is no machine; terrain is unowned.
+	b3Body_SetAssemblyId( BodyOf( world, body ), owner == 0xFFFFFFFFu ? 0u : (uint32_t)owner );
 }
 
 /** The owner of a body, by SLOT — what a body's userData carries. 0 when

@@ -266,6 +266,7 @@ b3BodyId b3CreateBody( b3WorldId worldId, const b3BodyDef* def )
 
 	b3Body* body = b3Array_Get( world->bodies, bodyId );
 	body->userData = def->userData;
+	body->assemblyId = 0;
 	body->setIndex = setId;
 	body->localIndex = set->bodySims.count - 1;
 	body->generation += 1;
@@ -1678,6 +1679,13 @@ void b3Body_SetUserData( b3BodyId bodyId, void* userData )
 	b3World* world = b3GetWorld( bodyId.world0 );
 	b3Body* body = b3GetBodyFullId( world, bodyId );
 	body->userData = userData;
+}
+
+void b3Body_SetAssemblyId( b3BodyId bodyId, uint32_t assemblyId )
+{
+	b3World* world = b3GetWorld( bodyId.world0 );
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+	body->assemblyId = assemblyId;
 }
 
 void* b3Body_GetUserData( b3BodyId bodyId )

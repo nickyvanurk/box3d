@@ -430,12 +430,14 @@ static int BulletMeetsASettlingBullet( void )
 		b3BodyId parked = b3CreateBody( worldId, &bodyDef );
 		b3CreateHullShape( parked, &shapeDef, &hull.base );
 		b3CreateHullShape( parked, &shapeDef, &thin.base );
+		b3Body_SetAssemblyId( parked, 2 );
 
 		// Its nose 0.9 m off the parked one's tail, and 1.25 m of travel a step.
 		bodyDef.position = (b3Pos){ 4.9f, 0.0f, 0.0f };
 		bodyDef.linearVelocity = (b3Vec3){ -30.0f, 0.0f, 0.0f };
 		b3BodyId striker = b3CreateBody( worldId, &bodyDef );
 		b3CreateHullShape( striker, &shapeDef, &hull.base );
+		b3Body_SetAssemblyId( striker, 1 );
 
 		b3World_Step( worldId, 1.0f / 24.0f, 4 );
 
@@ -444,6 +446,287 @@ static int BulletMeetsASettlingBullet( void )
 		b3DestroyWorld( worldId );
 
 		ENSURE( gap > -0.05f );
+	}
+
+	return 0;
+}
+
+/*
+ * A bullet that catches a body moving the same way pushes it.
+ *
+ * A sweep that stops a body moves it back to the touch with its velocity kept:
+ * it exchanges no momentum. Against a target that moves on, the next step began
+ * a gap apart, beyond the speculative distance whenever the pair closes faster
+ * than that, so no manifold formed and the sweep stopped the body again, every
+ * step: a car pushing another car tailgated it for half a second while the one
+ * in front never sped up. The step after a sweep stops a body against something
+ * that can move, that pair looks ahead by the travel it was closing at, and the
+ * discrete solver pushes.
+ */
+// The striker at vStriker catches the one in front, 0.5 m ahead at vFront, for
+// a second. Returns how many steps the striker's sweep stopped it.
+static int PushTheOneInFront( float vStriker, float vFront, uint32_t frontAssembly, float* vFrontAfter )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = (b3Vec3){ 0.0f, 0.0f, 0.0f };
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+
+	b3BoxHull hull = b3MakeBoxHull( 2.0f, 0.5f, 1.0f );
+	b3BoxHull thin = b3MakeBoxHull( 0.002f, 0.002f, 0.002f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+
+	// Both have a thin part, so both count as fast and sweep every step, the way
+	// a car's chassis and a wheel do. The striker is created first so it sweeps
+	// first, against the one in front's whole step: the hit is found mid-step and
+	// the one in front goes on to the end of it, leaving the next step a gap.
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.isBullet = true;
+	bodyDef.position = (b3Pos){ -4.5f, 0.0f, 0.0f };
+	bodyDef.linearVelocity = (b3Vec3){ vStriker, 0.0f, 0.0f };
+	b3BodyId striker = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( striker, &shapeDef, &hull.base );
+	b3CreateHullShape( striker, &shapeDef, &thin.base );
+	b3Body_SetAssemblyId( striker, 1 );
+
+	bodyDef.position = (b3Pos){ 0.0f, 0.0f, 0.0f };
+	bodyDef.linearVelocity = (b3Vec3){ vFront, 0.0f, 0.0f };
+	b3BodyId front = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( front, &shapeDef, &hull.base );
+	b3CreateHullShape( front, &shapeDef, &thin.base );
+	b3Body_SetAssemblyId( front, frontAssembly );
+
+	int stops = 0;
+	// The game's step: 24 a second.
+	for ( int step = 0; step < 24; step++ )
+	{
+		b3World_Step( worldId, 1.0f / 24.0f, 4 );
+		stops += b3Body_HadTimeOfImpact( striker ) ? 1 : 0;
+	}
+
+	*vFrontAfter = b3Body_GetLinearVelocity( front ).x;
+	printf( "    at %.0f m/s: in front %.2f m/s, striker %.2f m/s, stopped by its sweep %d times\n", vFront, *vFrontAfter,
+			b3Body_GetLinearVelocity( striker ).x, stops );
+	b3DestroyWorld( worldId );
+	return stops;
+}
+
+static int BulletPushesABodyThatMovesOn( void )
+{
+	// Slower than half the striker the gap a sweep leaves is under the closing
+	// travel; faster, it is the one in front's own travel after the hit.
+	float speeds[] = { 5.0f, 8.0f, 10.0f };
+	for ( int i = 0; i < 3; i++ )
+	{
+		float vFrontAfter;
+		int stops = PushTheOneInFront( 12.0f, speeds[i], 2, &vFrontAfter );
+
+		// Equal masses meeting with no bounce leave together at the mean.
+		ENSURE( vFrontAfter > 0.5f * ( 12.0f + speeds[i] ) - 0.5f );
+		ENSURE( stops <= 2 );
+	}
+
+	return 0;
+}
+
+/*
+ * A bullet that catches a body at walking pace pushes it without its sweep ever
+ * stopping it. Closing at 1 m/s, a step closes 4 cm, twice the default
+ * speculative distance: the pair would first meet inside a step, the sweep
+ * would stop the striker at the touch with no push, and a car nudging another
+ * would stutter. Two dynamic bodies look ahead by the step's relative travel.
+ */
+static int BulletCatchesABodyAtWalkingPace( void )
+{
+	float vFrontAfter;
+	int stops = PushTheOneInFront( 6.0f, 5.0f, 2, &vFrontAfter );
+	ENSURE( stops == 0 );
+	ENSURE( vFrontAfter > 5.25f );
+
+	return 0;
+}
+
+/*
+ * Two bodies of ONE machine keep the default look-ahead and sweep: a machine's
+ * hull and its own moving parts were tuned with them, and the look-ahead changed
+ * how far a tank drives. The walking-pace catch above, inside one machine, is
+ * still stopped by the striker's sweep.
+ */
+static int OneMachineKeepsItsSweep( void )
+{
+	float vFrontAfter;
+	int stops = PushTheOneInFront( 6.0f, 5.0f, 1, &vFrontAfter );
+	ENSURE( stops > 0 );
+
+	return 0;
+}
+
+/*
+ * A bullet that catches a body moving on at car speed pushes it. At the game's
+ * 24 steps a second the one in front travels a metre a step, so after a sweep
+ * stops the striker mid-step the one in front can be further on than the
+ * broadphase keeps a pair, and nothing but the next sweep stands between them.
+ */
+static int BulletPushesAtCarSpeed( void )
+{
+	float vFrontAfter;
+	int stops = PushTheOneInFront( 30.0f, 25.0f, 2, &vFrontAfter );
+	ENSURE( vFrontAfter > 27.0f );
+	ENSURE( stops <= 2 );
+
+	return 0;
+}
+
+// A bar 4 m long spinning at spin rad/s flies at speed past a box at rest, its
+// centre offsetZ to the side, so only the spinning ends can reach it. Returns
+// the deepest the two ever overlapped, and the box's speed after.
+static float SpinPast( float speed, float spin, float offsetZ, float* vStill )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = (b3Vec3){ 0.0f, 0.0f, 0.0f };
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+
+	b3BoxHull bar = b3MakeBoxHull( 2.0f, 0.2f, 0.2f );
+	b3BoxHull box = b3MakeBoxHull( 0.5f, 0.5f, 0.5f );
+	b3BoxHull thin = b3MakeBoxHull( 0.002f, 0.002f, 0.002f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.isBullet = true;
+	bodyDef.position = (b3Pos){ -0.25f * speed, 0.0f, offsetZ };
+	bodyDef.linearVelocity = (b3Vec3){ speed, 0.0f, 0.0f };
+	bodyDef.angularVelocity = (b3Vec3){ 0.0f, spin, 0.0f };
+	b3BodyId spinner = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( spinner, &shapeDef, &bar.base );
+	b3CreateHullShape( spinner, &shapeDef, &thin.base );
+	b3Body_SetAssemblyId( spinner, 1 );
+
+	bodyDef.position = (b3Pos){ 0.0f, 0.0f, 0.0f };
+	bodyDef.linearVelocity = b3Vec3_zero;
+	bodyDef.angularVelocity = b3Vec3_zero;
+	b3BodyId still = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( still, &shapeDef, &box.base );
+	b3CreateHullShape( still, &shapeDef, &thin.base );
+	b3Body_SetAssemblyId( still, 2 );
+
+	float deepest = 0.0f;
+	for ( int step = 0; step < 12; step++ )
+	{
+		b3World_Step( worldId, 1.0f / 24.0f, 4 );
+
+		b3ContactData data[8];
+		int n = b3Body_GetContactData( still, data, 8 );
+		for ( int c = 0; c < n; ++c )
+		{
+			for ( int m = 0; m < data[c].manifoldCount; ++m )
+			{
+				for ( int k = 0; k < data[c].manifolds[m].pointCount; ++k )
+				{
+					deepest = b3MinFloat( deepest, data[c].manifolds[m].points[k].separation );
+				}
+			}
+		}
+	}
+
+	*vStill = b3Length( b3Body_GetLinearVelocity( still ) );
+	printf( "    spinning at %.0f rad/s, %.0f m/s, %.2f m to the side: the box %.2f m/s, deepest overlap %.3f m\n", spin, speed,
+			offsetZ, *vStill, -deepest );
+	b3DestroyWorld( worldId );
+	return -deepest;
+}
+
+/*
+ * A spinning bullet whose spinning ends reach a box hits it rather than passing
+ * through. A pair the narrow phase gave points is left to the discrete solver
+ * instead of the sweep, and the narrow phase sees the pair at the step's start,
+ * not where the spin carries it.
+ */
+static int SpinningBulletDoesNotPassThrough( void )
+{
+	float speeds[] = { 40.0f, 240.0f };
+	float sides[] = { 1.2f, 1.8f };
+	for ( int i = 0; i < 2; i++ )
+	{
+		for ( int j = 0; j < 2; j++ )
+		{
+			float vStill;
+			SpinPast( speeds[i], 40.0f, sides[j], &vStill );
+			ENSURE( vStill > 1.0f );
+		}
+	}
+
+	return 0;
+}
+
+// A box at speed, its nose gapX behind the one at rest's tail, passes it with
+// its side offsetZ from the other's side (negative overlaps). Returns the one
+// at rest's speed after half a second.
+static float PassBeside( float speed, float gapX, float offsetZ, float* strikerVz, float* strikerVx )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = (b3Vec3){ 0.0f, 0.0f, 0.0f };
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+
+	b3BoxHull hull = b3MakeBoxHull( 2.0f, 0.5f, 1.0f );
+	b3BoxHull thin = b3MakeBoxHull( 0.002f, 0.002f, 0.002f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.isBullet = true;
+	bodyDef.position = (b3Pos){ -4.0f - gapX, 0.0f, 2.0f + offsetZ };
+	bodyDef.linearVelocity = (b3Vec3){ speed, 0.0f, 0.0f };
+	b3BodyId striker = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( striker, &shapeDef, &hull.base );
+	b3CreateHullShape( striker, &shapeDef, &thin.base );
+	b3Body_SetAssemblyId( striker, 1 );
+
+	bodyDef.position = (b3Pos){ 0.0f, 0.0f, 0.0f };
+	bodyDef.linearVelocity = b3Vec3_zero;
+	b3BodyId still = b3CreateBody( worldId, &bodyDef );
+	b3CreateHullShape( still, &shapeDef, &hull.base );
+	b3CreateHullShape( still, &shapeDef, &thin.base );
+	b3Body_SetAssemblyId( still, 2 );
+
+	for ( int step = 0; step < 12; step++ )
+	{
+		b3World_Step( worldId, 1.0f / 24.0f, 4 );
+	}
+
+	b3Vec3 v = b3Body_GetLinearVelocity( striker );
+	*strikerVz = v.z;
+	*strikerVx = v.x;
+	float vStill = b3Length( b3Body_GetLinearVelocity( still ) );
+	printf( "    at %.0f m/s from %.2f m behind, sides %.2f m apart: the one at rest %.2f m/s, striker %.2f, %.2f m/s\n", speed,
+			gapX, offsetZ, vStill, v.x, v.z );
+	b3DestroyWorld( worldId );
+	return vStill;
+}
+
+/*
+ * A fast box that clips another is stopped by it, and one that passes beside it
+ * is not touched. Two dynamic bodies look ahead by the step's relative travel,
+ * up to the broadphase margin, and the step after a sweep stops a body against
+ * another by up to the smaller body's size: a look-ahead must never become a
+ * hit on a body the pass never reaches.
+ */
+static int BulletClipsButNeverReachesFromAfar( void )
+{
+	float speeds[] = { 10.0f, 40.0f, 240.0f };
+	for ( int i = 0; i < 3; i++ )
+	{
+		float vz, vx;
+
+		// Clipping it by 10 cm: the hit happens, so the one at rest is pushed.
+		float vStill = PassBeside( speeds[i], 0.25f * speeds[i], -0.1f, &vz, &vx );
+		ENSURE( vStill > 1.0f );
+		ENSURE( vx < speeds[i] );
+
+		// From 30 cm behind, corners missing by 5 cm: nothing touches.
+		vStill = PassBeside( speeds[i], 0.3f, 0.05f, &vz, &vx );
+		ENSURE( vStill == 0.0f );
+		ENSURE( vx == speeds[i] && vz == 0.0f );
 	}
 
 	return 0;
@@ -1308,6 +1591,12 @@ int WorldTest( void )
 	RUN_SUBTEST( TestSensor );
 	RUN_SUBTEST( TestContinuousMoveEvent );
 	RUN_SUBTEST( BulletMeetsASettlingBullet );
+	RUN_SUBTEST( BulletPushesABodyThatMovesOn );
+	RUN_SUBTEST( BulletClipsButNeverReachesFromAfar );
+	RUN_SUBTEST( BulletCatchesABodyAtWalkingPace );
+	RUN_SUBTEST( OneMachineKeepsItsSweep );
+	RUN_SUBTEST( BulletPushesAtCarSpeed );
+	RUN_SUBTEST( SpinningBulletDoesNotPassThrough );
 	RUN_SUBTEST( StepImpulseIsTheContactsMomentum );
 	RUN_SUBTEST( TestContactEvents );
 	RUN_SUBTEST( TestHitEvents );

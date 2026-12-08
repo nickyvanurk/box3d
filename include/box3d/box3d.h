@@ -539,6 +539,11 @@ B3_API void b3Body_SetUserData( b3BodyId bodyId, void* userData );
 /// Get the user data stored in a body
 B3_API void* b3Body_GetUserData( b3BodyId bodyId );
 
+/// Set the machine a body is part of (0 for none). Two dynamic bodies of different machines
+/// look ahead for each other by their relative travel, and a sweep leaves such a pair to the
+/// solver once it has manifold points; bodies of one machine, or without one, do neither.
+B3_API void b3Body_SetAssemblyId( b3BodyId bodyId, uint32_t assemblyId );
+
 /// Get the world position of a body. This is the location of the body origin.
 B3_API b3Pos b3Body_GetPosition( b3BodyId bodyId );
 
