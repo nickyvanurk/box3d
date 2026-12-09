@@ -4377,7 +4377,7 @@ static float OnFilteredCastHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, f
 }
 
 int b3w_cast_sphere_filtered( int handle, float cx, float cy, float cz, float radius, float dx, float dy, float dz,
-							  int exclude, float* out )
+							  int categoryBits, int maskBits, int exclude, float* out )
 {
 	World* world = GetWorld( handle );
 	if ( world == NULL )
@@ -4394,8 +4394,16 @@ int b3w_cast_sphere_filtered( int handle, float cx, float cy, float cz, float ra
 	FilteredCastHit ctx = { .closest = { .fraction = 1.0f, .normal = { 0.0f, 1.0f, 0.0f }, .hit = false },
 							.exclude = BodyOf( world, SlotOf( world, exclude ) ) };
 
-	b3World_CastShape( world->id, ( b3Pos ){ cx, cy, cz }, &proxy, ( b3Vec3 ){ dx, dy, dz }, b3DefaultQueryFilter(),
-					   OnFilteredCastHit, &ctx );
+	// The ray's filter (`b3w_cast_ray_filtered`): zero masks mean every shape.
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	if ( maskBits != 0 )
+	{
+		filter.categoryBits = (uint64_t)(uint32_t)categoryBits;
+		filter.maskBits = (uint64_t)(uint32_t)maskBits;
+	}
+
+	b3World_CastShape( world->id, ( b3Pos ){ cx, cy, cz }, &proxy, ( b3Vec3 ){ dx, dy, dz }, filter, OnFilteredCastHit,
+					   &ctx );
 
 	if ( ctx.closest.hit == false )
 	{
