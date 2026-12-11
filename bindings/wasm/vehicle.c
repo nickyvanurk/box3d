@@ -650,6 +650,14 @@ typedef struct
 	 * then drags on them — and is left to be made on its own.)
 	 */
 	b3Filter filter;
+	/**
+	 * What the suspension's casts take for ground, in the same terms: the
+	 * casts' own category, the host's, and the machine's mask. So a shape
+	 * the machine does not meet (another player's, where the host says
+	 * machines pass through each other) is no ground for its tyres either,
+	 * from either side.
+	 */
+	b3QueryFilter castFilter;
 } Vehicle;
 
 static b3Vec3 AxisVector( int index )
@@ -1364,7 +1372,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	 * every triangle, so the three slots, the dedup and the coupled multi-row
 	 * solve below never saw more than one input.
 	 */
-	b3World_CastShapeAll( v->world, castStart, &proxy, Scale( direction, maxToi ), b3DefaultQueryFilter(), OnWheelHit,
+	b3World_CastShapeAll( v->world, castStart, &proxy, Scale( direction, maxToi ), v->castFilter, OnWheelHit,
 						  &cast );
 
 	// Filter: chassis pose. Drop every hit when the suspension does not point
@@ -4112,7 +4120,7 @@ static int ReserveVehicleSlot( void )
 	return g_vehicleSlots++;
 }
 
-int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter )
+int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter )
 {
 	int i = ReserveVehicleSlot();
 	if ( i < 0 )
@@ -4131,6 +4139,7 @@ int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Fi
 	v->indexForwardAxis = 0;
 	v->owner = 0;
 	v->filter = filter;
+	v->castFilter = castFilter;
 	return i;
 }
 
