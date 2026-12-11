@@ -3894,7 +3894,8 @@ float b3w_prismatic_translation( int handle, int joint )
 // JavaScript's world handle and body index into the ids it works in.
 // ---------------------------------------------------------------------------
 
-int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter );
+int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter,
+						bool sensorsAreGround );
 /** Defined in vehicle.c: the host set a body's mass; a chassis re-shares to its wheels. */
 void b3w_vehicle_chassis_mass_set( b3BodyId body );
 void b3w_vehicle_prepare( void* vehicle, float dt );
@@ -3904,8 +3905,9 @@ void* b3w_vehicle_get( int handle );
 /// The machine's collision filter is stated here, in the same terms the host
 /// gives its structure shapes (category, mask, group), and its tyres wear it.
 /// `castCategory` is the suspension casts' own category: they take for ground
-/// what the machine's mask accepts and what accepts that category.
-int b3w_create_vehicle( int handle, int chassis, int category, int mask, int group, int castCategory )
+/// what the machine's mask accepts and what accepts that category, and a
+/// sensor only while `sensorsAreGround`.
+int b3w_create_vehicle( int handle, int chassis, int category, int mask, int group, int castCategory, int sensorsAreGround )
 {
 	World* world = GetWorld( handle );
 	b3BodyId chassisBody = BodyOf( world, SlotOf( world, chassis ) );
@@ -3920,7 +3922,7 @@ int b3w_create_vehicle( int handle, int chassis, int category, int mask, int gro
 	b3QueryFilter castFilter = b3DefaultQueryFilter();
 	castFilter.categoryBits = (uint64_t)(uint32_t)castCategory;
 	castFilter.maskBits = (uint64_t)(uint32_t)mask;
-	return b3w_vehicle_create( world->id, handle, chassisBody, filter, castFilter );
+	return b3w_vehicle_create( world->id, handle, chassisBody, filter, castFilter, sensorsAreGround != 0 );
 }
 
 /**

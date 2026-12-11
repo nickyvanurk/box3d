@@ -658,6 +658,13 @@ typedef struct
 	 * from either side.
 	 */
 	b3QueryFilter castFilter;
+	/**
+	 * Whether a sensor is ground for the casts. A sensor is a part with no
+	 * solid collider (a Light's slab), and it keeps the engine's filter, so the
+	 * cast filter above cannot refuse it: a machine that meets no other
+	 * machine says false here, and stands on no part of one.
+	 */
+	bool sensorsAreGround;
 } Vehicle;
 
 static b3Vec3 AxisVector( int index )
@@ -843,6 +850,8 @@ typedef struct
 	b3BodyId chassis;
 	uint32_t owner;
 	int worldHandle;
+	/** `Vehicle.sensorsAreGround`. */
+	bool sensorsAreGround;
 	/** The surface filter, applied here rather than after the cast: a hit on a
 	 *  wall must not occupy a slot a drivable surface behind it could use.
 	 *  Judged against the vehicle's GROUND up — see `GroundUp`. */
@@ -1060,6 +1069,11 @@ static float OnWheelHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fr
 	// that with `stop_at_penetration: false`; Box3D has no such option, so the
 	// chassis is skipped by identity — it can never be its own ground.
 	if ( B3_ID_EQUALS( hitBody, ctx->chassis ) )
+	{
+		return -1.0f;
+	}
+
+	if ( ctx->sensorsAreGround == false && b3Shape_IsSensor( shapeId ) )
 	{
 		return -1.0f;
 	}
@@ -1355,6 +1369,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	WheelCast cast = { .chassis = v->chassis,
 					   .owner = v->owner,
 					   .worldHandle = v->worldHandle,
+					   .sensorsAreGround = v->sensorsAreGround,
 					   .groundUp = groundUp,
 					   .minSurfaceUpFacing = cmath_cosf( w->surfaceRejectAngle ),
 					   .hardPoint = source,
@@ -4120,7 +4135,8 @@ static int ReserveVehicleSlot( void )
 	return g_vehicleSlots++;
 }
 
-int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter )
+int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter,
+						bool sensorsAreGround )
 {
 	int i = ReserveVehicleSlot();
 	if ( i < 0 )
@@ -4140,6 +4156,7 @@ int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Fi
 	v->owner = 0;
 	v->filter = filter;
 	v->castFilter = castFilter;
+	v->sensorsAreGround = sensorsAreGround;
 	return i;
 }
 
