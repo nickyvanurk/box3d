@@ -3209,6 +3209,15 @@ static bool KeepTyreContact( Vehicle* v, Wheel* w, b3ShapeId other, b3Pos point,
 		return false;
 	}
 
+	// Another machine's tyre is the tyre's to meet at every angle: the sweep never
+	// stands on one (`OnWheelHit`). Left to the suspension under the wheel, it was
+	// nobody's, and two tanks driven together sank wheel into wheel and stayed
+	// hooked: reversing dragged the other one along.
+	if ( b3w_is_tyre( other ) )
+	{
+		return true;
+	}
+
 	// A surface the wheel's sweep is STANDING ON this tick is the suspension's,
 	// whatever angle the tyre now sees it at. PhysX's sweep and contact tests share
 	// their thresholds so one surface can never be both; here they look from

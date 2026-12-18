@@ -1773,6 +1773,15 @@ b3AABB b3World_GetBounds( b3WorldId worldId )
 	return worldBounds;
 }
 
+void b3World_HoldForces( b3WorldId worldId, bool flag )
+{
+	b3World* world = b3GetUnlockedWorldFromId( worldId );
+	if ( world != NULL )
+	{
+		world->holdForces = flag;
+	}
+}
+
 void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* context )
 {
 	b3World* world = b3GetUnlockedWorldFromId( worldId );

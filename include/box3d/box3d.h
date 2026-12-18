@@ -68,6 +68,10 @@ typedef void b3MovedBoundsFcn( int bodyIndex, b3AABB bounds, void* context );
 /// `b3ShapeDef::invokeContactCreation` (the default): the broad-phase does not buffer a static proxy otherwise.
 B3_API void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* context );
 
+/// While set, a step leaves the forces applied to each body in place, so one tick can be several
+/// steps under the same forces. Clear it before the last of them.
+B3_API void b3World_HoldForces( b3WorldId worldId, bool flag );
+
 /// Get the body events for the current time step. The event data is transient. Do not store a reference to this data.
 B3_API b3BodyEvents b3World_GetBodyEvents( b3WorldId worldId );
 

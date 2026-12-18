@@ -342,6 +342,19 @@ typedef struct b3ContinuousContext
 	int rootIterations;
 } b3ContinuousContext;
 
+// How far one body moves relative to the other in this step, from velocities: a body
+// already swept has center0 == center and reads as still. Turning is left out: a long
+// machine's corner outruns the look-ahead at half a radian a second, and the corners of
+// two machines leaning on each other are in contact already.
+static float b3RelativeTravel( b3World* world, b3Body* bodyA, b3Body* bodyB )
+{
+	b3BodyState* stateA = b3GetBodyState( world, bodyA );
+	b3BodyState* stateB = b3GetBodyState( world, bodyB );
+	b3Vec3 vA = stateA != NULL ? stateA->linearVelocity : b3Vec3_zero;
+	b3Vec3 vB = stateB != NULL ? stateB->linearVelocity : b3Vec3_zero;
+	return world->inv_dt > 0.0f ? b3Length( b3Sub( vA, vB ) ) / world->inv_dt : 0.0f;
+}
+
 // This is called from b3DynamicTree_Query for continuous collision
 // Whether the narrow phase gave these two shapes of the body manifold points this
 // step. The fast body's contact list is short (a car's few neighbours), and the
@@ -475,6 +488,18 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
 	b3Body* fastBody = b3Array_Get( world->bodies, fastBodySim->bodyId );
 	if ( body->type == b3_dynamicBody && b3AreDifferentAssemblies( fastBody, body ) &&
 		 b3HasTouchingContact( world, fastBody, fastShape->id, shapeId ) )
+	{
+		return true;
+	}
+
+	// And so is a pair that barely moves relative to each other, whatever the ground
+	// speed of both. The sweep halts one body part way and leaves the other at the end
+	// of its step: of two tanks pushing along at 23 m/s, a metre a step, the one in
+	// front was halted by the one behind, which landed half a metre inside it and
+	// stayed hooked there. Nothing tunnels within the margin the narrow phase looks
+	// ahead by.
+	if ( body->type == b3_dynamicBody && b3AreDifferentAssemblies( fastBody, body ) &&
+		 b3RelativeTravel( world, fastBody, body ) <= B3_MAX_AABB_MARGIN )
 	{
 		return true;
 	}
@@ -862,8 +887,11 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 		moveEvents[simIndex].fellAsleep = false;
 
 		// reset applied force and torque
-		sim->force = b3Vec3_zero;
-		sim->torque = b3Vec3_zero;
+		if ( world->holdForces == false )
+		{
+			sim->force = b3Vec3_zero;
+			sim->torque = b3Vec3_zero;
+		}
 
 		// If you hit this then it means you deferred mass computation but never called b3Body_ApplyMassFromShapes
 		// or b3Body_SetMassData.
