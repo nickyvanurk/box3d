@@ -2017,6 +2017,30 @@ void b3w_set_gravity_scale( int handle, int body, float scale )
 	b3Body_SetGravityScale( id, scale );
 }
 
+/**
+ * Take a body out of the world, or put it back: its shapes leave the broadphase
+ * and its joints the solver, and nothing collides with it, casts onto it or
+ * steps it until it returns. What it holds (shapes, mass, joints) stays as built.
+ */
+void b3w_set_body_enabled( int handle, int body, int on )
+{
+	BODY_OR_RETURN( id, handle, body )
+	if ( on != 0 )
+	{
+		b3Body_Enable( id );
+	}
+	else
+	{
+		b3Body_Disable( id );
+	}
+}
+
+int b3w_is_body_enabled( int handle, int body )
+{
+	BODY_OR_RETURN( id, handle, body, B3W_UNKNOWN )
+	return b3Body_IsEnabled( id ) ? 1 : 0;
+}
+
 void b3w_keep_awake( int handle, int body )
 {
 	BODY_OR_RETURN( id, handle, body )

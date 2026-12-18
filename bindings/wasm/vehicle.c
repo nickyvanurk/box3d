@@ -4302,6 +4302,39 @@ void b3w_vehicle_set_placed( int handle, int on )
 	v->placed = on != 0;
 }
 
+/**
+ * Take the vehicle's wheel bodies out of the world, or put them back, beside
+ * its chassis (`b3w_set_body_enabled`): a machine too far from anything to be
+ * touched is held whole and costs the step nothing. A wheel body is the
+ * vehicle's own, so the host cannot reach it by a slot. Out of the world the
+ * chassis is not awake, which is what keeps this vehicle out of the step's
+ * placing; its host does not prepare it, so it is never armed.
+ */
+void b3w_vehicle_set_enabled( int handle, int on )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+	for ( int i = 0; i < v->wheelCount; i++ )
+	{
+		Wheel* w = &v->wheels[i];
+		if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+		{
+			continue;
+		}
+		if ( on != 0 )
+		{
+			b3Body_Enable( w->body );
+		}
+		else
+		{
+			b3Body_Disable( w->body );
+		}
+	}
+}
+
 /** Defined for shim.c's pre-solve: is this the tyre of a placed vehicle? */
 bool b3w_tyre_is_placed( b3ShapeId shapeId )
 {
