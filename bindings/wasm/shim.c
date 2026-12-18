@@ -2053,6 +2053,13 @@ void b3w_wake( int handle, int body )
 	b3Body_SetAwake( id, true );
 }
 
+/* Asleep now, with everything it is joined to or resting on: Box3D sleeps an island whole. */
+void b3w_sleep( int handle, int body )
+{
+	BODY_OR_RETURN( id, handle, body )
+	b3Body_SetAwake( id, false );
+}
+
 int b3w_is_valid( int handle, int body )
 {
 	return B3_IS_NULL( BodyId( handle, body ) ) ? 0 : 1;
