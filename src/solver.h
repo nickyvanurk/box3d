@@ -314,6 +314,9 @@ typedef struct b3StepContext
 	int activeColorCount;
 	int workerCount;
 
+	// Set when the world uses the AVBD solver
+	struct b3AvbdSolver* avbd;
+
 	b3SolverStage* stages;
 	int stageCount;
 	int orchestratorIndex;

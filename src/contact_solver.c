@@ -26,8 +26,9 @@
 // s(t) = s0 + dot(cB0 - cA0, normal) + dot(dpB - dpA + rot(dqB, rB0) - rot(dqA, rA0), normal)
 // s_base = s0 + dot(cB0 - cA0, normal)
 
-// Prepare overflow constraints
-void b3PrepareContacts_Overflow( b3StepContext* context )
+// Prepare scalar constraints: the overflow color, or every awake contact for the AVBD solver
+void b3PrepareContactConstraints( b3StepContext* context, b3ContactConstraint* base, b3ManifoldConstraint* manifoldBase,
+								  const b3ContactSpec* specs, int contactCount )
 {
 	b3TracyCZoneNC( prepare_contact, "Prepare Contact", b3_colorYellow, true );
 
@@ -40,12 +41,6 @@ void b3PrepareContacts_Overflow( b3StepContext* context )
 
 	// Used for friction center weighting.
 	float invTau = 1.0f / B3_SPECULATIVE_DISTANCE;
-
-	b3GraphColor* overflow = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
-	b3ManifoldConstraint* manifoldBase = overflow->manifoldConstraints;
-	b3ContactConstraint* base = overflow->contactConstraints;
-	b3ContactSpec* specs = overflow->contacts.data;
-	int contactCount = overflow->contacts.count;
 
 	for ( int index = 0; index < contactCount; ++index )
 	{
@@ -268,6 +263,13 @@ void b3PrepareContacts_Overflow( b3StepContext* context )
 	}
 
 	b3TracyCZoneEnd( prepare_contact );
+}
+
+void b3PrepareContacts_Overflow( b3StepContext* context )
+{
+	b3GraphColor* overflow = context->world->constraintGraph.colors + B3_OVERFLOW_INDEX;
+	b3PrepareContactConstraints( context, overflow->contactConstraints, overflow->manifoldConstraints, overflow->contacts.data,
+								 overflow->contacts.count );
 }
 
 void b3WarmStartContacts_Overflow( b3StepContext* context )
@@ -665,13 +667,11 @@ void b3SolveContacts_Overflow( b3StepContext* context )
 	}
 }
 
-void b3ApplyRestitution_Overflow( b3StepContext* context )
+static void b3ApplyContactRestitution( b3StepContext* context, b3ContactConstraint* contactConstraints, int contactCount )
 {
 	b3TracyCZoneNC( restitution_overflow, "Restitution Overflow", b3_colorViolet, true );
 
 	b3World* world = context->world;
-	b3GraphColor* color = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
-	b3ContactConstraint* contactConstraints = color->contactConstraints;
 	b3BodyState* states = context->states;
 
 	float threshold = world->restitutionThreshold;
@@ -679,8 +679,6 @@ void b3ApplyRestitution_Overflow( b3StepContext* context )
 	bool propagate = world->enableRestitutionPropagation;
 
 	b3BodyState dummyState = b3_identityBodyState;
-
-	int contactCount = color->contacts.count;
 
 	for ( int i = 0; i < contactCount; ++i )
 	{
@@ -792,13 +790,15 @@ void b3ApplyRestitution_Overflow( b3StepContext* context )
 	b3TracyCZoneEnd( restitution_overflow );
 }
 
-void b3StoreImpulses_Overflow( b3StepContext* context )
+void b3ApplyRestitution_Overflow( b3StepContext* context )
+{
+	b3GraphColor* color = context->world->constraintGraph.colors + B3_OVERFLOW_INDEX;
+	b3ApplyContactRestitution( context, color->contactConstraints, color->contacts.count );
+}
+
+void b3StoreContactImpulses( b3StepContext* context, b3ContactConstraint* base, int contactCount )
 {
 	b3World* world = context->world;
-
-	b3GraphColor* overflow = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
-	b3ContactConstraint* base = overflow->contactConstraints;
-	int contactCount = overflow->contacts.count;
 
 	b3TaskContext* taskContext = world->taskContexts.data;
 	b3BitSet* hitEventBitSet = &taskContext->hitEventBitSet;
@@ -812,8 +812,6 @@ void b3StoreImpulses_Overflow( b3StepContext* context )
 		// Having this contact pointer simplifies impulse storage
 		b3Contact* contact = contactConstraint->contact;
 		B3_ASSERT( contact != NULL );
-
-		B3_VALIDATE( contact->contactId == overflow->contacts.data[index].contactId );
 
 		int manifoldCount = contactConstraint->manifoldCount;
 		B3_ASSERT( manifoldCount == contact->manifoldCount );
@@ -853,6 +851,12 @@ void b3StoreImpulses_Overflow( b3StepContext* context )
 	}
 
 	taskContext->hasHitEvents = hasHitEvents;
+}
+
+void b3StoreImpulses_Overflow( b3StepContext* context )
+{
+	b3GraphColor* overflow = context->world->constraintGraph.colors + B3_OVERFLOW_INDEX;
+	b3StoreContactImpulses( context, overflow->contactConstraints, overflow->contacts.count );
 }
 
 void b3PrepareContacts_Convex( b3SolverBlock block, b3StepContext* context )

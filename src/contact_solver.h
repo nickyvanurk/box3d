@@ -64,6 +64,11 @@ typedef struct b3ContactConstraint
 
 int b3GetWideContactConstraintByteCount( int simdWidth );
 
+// Scalar contact constraints over any list of contacts. The overflow color and the AVBD solver share these.
+void b3PrepareContactConstraints( b3StepContext* context, b3ContactConstraint* base, b3ManifoldConstraint* manifoldBase,
+								  const struct b3ContactSpec* specs, int contactCount );
+void b3StoreContactImpulses( b3StepContext* context, b3ContactConstraint* base, int contactCount );
+
 // Overflow contacts don't fit into the constraint graph coloring
 void b3PrepareContacts_Overflow( b3StepContext* context );
 void b3WarmStartContacts_Overflow( b3StepContext* context );

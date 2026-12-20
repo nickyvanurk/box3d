@@ -67,6 +67,8 @@ source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}" PREFIX "" FILES ${BOX3D_TEST_FIL
 # test_wheel_placement.c includes the wasm binding's vehicle.c, which calls the
 # repo's C cmath (native/cmath, beside this fork) and the shim's slot and
 # allocation helpers, so both are built into the test app.
-set(BOX3D_CMATH_DIR ${CMAKE_SOURCE_DIR}/../cmath)
+if(NOT DEFINED BOX3D_CMATH_DIR)
+	set(BOX3D_CMATH_DIR ${CMAKE_SOURCE_DIR}/../cmath)
+endif()
 target_include_directories(test PRIVATE ${BOX3D_CMATH_DIR})
 target_sources(test PRIVATE ${BOX3D_CMATH_DIR}/cmath.c ${CMAKE_SOURCE_DIR}/bindings/wasm/shim.c)

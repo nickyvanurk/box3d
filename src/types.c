@@ -62,6 +62,7 @@ b3WorldDef b3DefaultWorldDef( void )
 
 	def.enableSleep = true;
 	def.enableContinuous = true;
+	def.enableAvbd = true;
 	def.internalValue = B3_SECRET_COOKIE;
 	return def;
 }

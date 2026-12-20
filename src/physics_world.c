@@ -370,6 +370,7 @@ b3WorldId b3CreateWorld( const b3WorldDef* def )
 	world->locked = false;
 	world->enableWarmStarting = true;
 	world->enableContinuous = def->enableContinuous;
+	world->enableAvbd = def->enableAvbd;
 	world->enableSpeculative = true;
 	world->useScheduler = false;
 	world->userData = def->userData;

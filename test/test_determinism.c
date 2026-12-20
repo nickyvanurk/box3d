@@ -19,27 +19,27 @@
 // Double precision accumulates body positions in double, so the settle/sleep step and the
 // state hash differ from the float build. Both modes are internally deterministic.
 #if defined( BOX3D_DOUBLE_PRECISION )
-#define RAGDOLL_SLEEP_STEP 340
-#define RAGDOLL_HASH 0x0660B7D9
-#define WAVE_PILE_SLEEP_STEP 281
-#define WAVE_PILE_HASH 0xBBF587ED
+#define RAGDOLL_SLEEP_STEP 325
+#define RAGDOLL_HASH 0xF33D1B85
+#define WAVE_PILE_SLEEP_STEP 401
+#define WAVE_PILE_HASH 0xFEB24CD2
 #define QUERY_SPAWN_SLEEP_STEP 242
-#define QUERY_SPAWN_HASH 0x2F3A8068
+#define QUERY_SPAWN_HASH 0x12493D4E
 #define QUERY_SPAWN_HIT_COUNT 59
-#define QUERY_SPAWN_QUERY_HASH 0x5B4429DC
-#define MESH_DROP_SLEEP_STEP 221
-#define MESH_DROP_HASH 0x33954B85
+#define QUERY_SPAWN_QUERY_HASH 0x76E18D5C
+#define MESH_DROP_SLEEP_STEP 189
+#define MESH_DROP_HASH 0xDEE32757
 #else
-#define RAGDOLL_SLEEP_STEP 358
-#define RAGDOLL_HASH 0x4E1288AA
-#define WAVE_PILE_SLEEP_STEP 319
-#define WAVE_PILE_HASH 0xD81E53DC
+#define RAGDOLL_SLEEP_STEP 345
+#define RAGDOLL_HASH 0x906E18D2
+#define WAVE_PILE_SLEEP_STEP 401
+#define WAVE_PILE_HASH 0xFD92085B
 #define QUERY_SPAWN_SLEEP_STEP 242
-#define QUERY_SPAWN_HASH 0xBBB031CE
+#define QUERY_SPAWN_HASH 0xF5B436EB
 #define QUERY_SPAWN_HIT_COUNT 59
-#define QUERY_SPAWN_QUERY_HASH 0xE3271F3D
-#define MESH_DROP_SLEEP_STEP 221
-#define MESH_DROP_HASH 0xD1421FCF
+#define QUERY_SPAWN_QUERY_HASH 0x2279CCBD
+#define MESH_DROP_SLEEP_STEP 189
+#define MESH_DROP_HASH 0xE619CC8F
 #endif
 
 // The goldens above pin exact values for the default four point manifold. A build that

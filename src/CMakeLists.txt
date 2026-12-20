@@ -6,6 +6,8 @@ set(BOX3D_SOURCE_FILES
 	algorithm.h
 	arena_allocator.c
 	arena_allocator.h
+	avbd_solver.c
+	avbd_solver.h
 	bitset.c
 	bitset.h
 	block_allocator.c

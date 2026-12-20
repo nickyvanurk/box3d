@@ -6,6 +6,7 @@
 #include "aabb.h"
 #include "arena_allocator.h"
 #include "bitset.h"
+#include "avbd_solver.h"
 #include "body.h"
 #include "compound.h"
 #include "contact.h"
@@ -1313,6 +1314,52 @@ static void b3ExecuteMainStage( b3SolverStage* stage, b3StepContext* context, ui
 }
 
 // Parallel solver task
+// The AVBD solver replaces every stage between integrating velocities and storing impulses
+static void b3SolveStepAvbd( b3StepContext* context )
+{
+	b3Profile* profile = &context->world->profile;
+	b3AvbdSolver* solver = context->avbd;
+	int bodyCount = context->awakeBodyCount;
+	uint64_t ticks = b3GetTicks();
+
+	b3AvbdPrepare( solver, context );
+	profile->prepareConstraints += b3GetMillisecondsAndReset( &ticks );
+
+	for ( int i = 0; i < context->subStepCount; ++i )
+	{
+		b3AvbdBeginSubstep( solver, context );
+		for ( int j = 0; j < bodyCount; j += UINT16_MAX )
+		{
+			b3SolverBlock block = { .startIndex = j, .count = (uint16_t)b3MinInt( bodyCount - j, UINT16_MAX ) };
+			b3IntegrateVelocitiesTask( block, context );
+		}
+		context->saveHitVelocities = false;
+		profile->integrateVelocities += b3GetMillisecondsAndReset( &ticks );
+
+		// See b3SolverTask. Force models see gravity and the solver sees the force models.
+		if ( context->world->subStepFcn != NULL )
+		{
+			context->world->subStepFcn( context->h, context->world->subStepContext );
+		}
+
+		b3AvbdSolve( solver, context );
+		profile->solveImpulses += b3GetMillisecondsAndReset( &ticks );
+
+		for ( int j = 0; j < bodyCount; j += UINT16_MAX )
+		{
+			b3SolverBlock block = { .startIndex = j, .count = (uint16_t)b3MinInt( bodyCount - j, UINT16_MAX ) };
+			b3IntegratePositionsTask( block, context );
+		}
+		profile->integratePositions += b3GetMillisecondsAndReset( &ticks );
+
+		b3AvbdRelax( solver, context );
+		profile->relaxImpulses += b3GetMillisecondsAndReset( &ticks );
+	}
+
+	b3AvbdFinish( solver, context );
+	profile->storeImpulses += b3GetMillisecondsAndReset( &ticks );
+}
+
 static void b3SolverTask( void* taskContext )
 {
 	b3WorkerContext* workerContext = (b3WorkerContext*)taskContext;
@@ -1325,6 +1372,13 @@ static void b3SolverTask( void* taskContext )
 	if ( b3AtomicCompareExchangeInt( &context->orchestratorClaimed, 0, 1 ) )
 	{
 		context->orchestratorIndex = workerIndex;
+
+		if ( context->avbd != NULL )
+		{
+			b3SolveStepAvbd( context );
+			b3AtomicStoreU32( &context->atomicSyncBits, UINT_MAX );
+			return;
+		}
 
 		// The orchestrator synchronizes the workers and does work itself.
 		//
@@ -2016,6 +2070,7 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 		stepContext->wideMeshManifoldStarts = meshManifoldStarts;
 		stepContext->meshLaneOrder = meshLaneOrder;
 		stepContext->orchestratorIndex = B3_NULL_INDEX;
+		stepContext->avbd = world->enableAvbd ? b3CreateAvbdSolver( world, stepContext ) : NULL;
 		b3AtomicStoreU32( &stepContext->atomicSyncBits, 0 );
 		b3AtomicStoreInt( &stepContext->orchestratorClaimed, 0 );
 
@@ -2090,6 +2145,12 @@ void b3BeginBullets( b3World* world, b3StepContext* stepContext )
 {
 	// Free in reverse order
 	b3GraphColor* overflow = world->constraintGraph.colors + B3_OVERFLOW_INDEX;
+
+	if ( stepContext->avbd != NULL )
+	{
+		b3DestroyAvbdSolver( world, stepContext->avbd );
+		stepContext->avbd = NULL;
+	}
 
 	b3StackFree( &world->stack, stepContext->graphBlocks );
 	b3StackFree( &world->stack, stepContext->jointBlocks );

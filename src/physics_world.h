@@ -310,6 +310,7 @@ typedef struct b3World
 	// not a real mutex. This should have minimal performance impact.
 	bool locked;
 	bool enableWarmStarting;
+	bool enableAvbd;
 	bool enableContinuous;
 	bool enableSpeculative;
 	bool inUse;

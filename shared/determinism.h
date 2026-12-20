@@ -88,11 +88,11 @@ void DestroyQuerySpawn( QuerySpawnData* data );
 // A grid of short hinged columns that fall and settle. Light enough to step in a unit test
 // and it exercises joints, sleeping islands, and island splitting.
 #if defined( BOX3D_DOUBLE_PRECISION )
-#define FALLING_HINGE_SLEEP_STEP 272
-#define FALLING_HINGE_HASH 0xFD8AC27F
+#define FALLING_HINGE_SLEEP_STEP 314
+#define FALLING_HINGE_HASH 0x9366EADA
 #else
-#define FALLING_HINGE_SLEEP_STEP 252
-#define FALLING_HINGE_HASH 0x833368F1
+#define FALLING_HINGE_SLEEP_STEP 275
+#define FALLING_HINGE_HASH 0x757BCB79
 #endif
 
 typedef struct FallingHingeData

@@ -261,6 +261,10 @@ typedef struct b3WorldDef
 	/// Enable continuous collision
 	bool enableContinuous;
 
+	/// Solve with augmented vertex block descent: hard joints and contacts, much stiffer for light links between heavy
+	/// bodies, single threaded. Turn off for the soft step solver, which is multithreaded and wide. On by default.
+	bool enableAvbd;
+
 	/// Number of workers to use with the provided task system. Box3D performs best when using only
 	/// performance cores and accessing a single L2 cache. Efficiency cores and hyper-threading
 	/// provide little benefit and may even harm performance. This is clamped to the range [1,
