@@ -18,6 +18,7 @@
 // integers has no business making a host call per contact pair.
 
 #include "box3d/box3d.h"
+#include "cmath.h"
 
 #include <malloc.h>
 #include <stdio.h>
@@ -214,10 +215,31 @@ static void FreeForBox3D( void* mem )
 /** Boxes nearer than this, m, are one arrival: the parts of one machine. */
 #define ARRIVAL_JOIN 4.0f
 
+/** What one body did to another in the parts of a split tick before its last (`b3w_step`). */
+typedef struct Struck
+{
+	int slot;
+	int other;
+	/** The fastest they came together, and the normal of that, pointing away from `slot`'s body. */
+	float approachSpeed;
+	b3Vec3 normal;
+	/** What `slot`'s body was given. */
+	b3Vec3 impulse;
+} Struck;
+
 typedef struct World
 {
 	b3WorldId id;
 	bool inUse;
+
+	/**
+	 * The last tick's, empty unless it was split. Contacts are read once a tick
+	 * and hold their last step only: two machines that hit and sprang apart in an
+	 * earlier one would never have met.
+	 */
+	Struck* struck;
+	int struckCount;
+	int struckCapacity;
 
 	/*
 	 * BODIES: a handle is an identity, a slot is storage, and they are two
@@ -697,6 +719,17 @@ static void ReleaseBodySlot( World* world, int slot )
 	world->bodies[slot] = b3_nullBodyId;
 	world->freeSlots[world->freeSlotCount++] = slot;
 	world->liveBodyCount--;
+
+	// The slot's next body has struck nothing.
+	int kept = 0;
+	for ( int i = 0; i < world->struckCount; i++ )
+	{
+		if ( world->struck[i].slot != slot && world->struck[i].other != slot )
+		{
+			world->struck[kept++] = world->struck[i];
+		}
+	}
+	world->struckCount = kept;
 }
 
 /** The handle a live body's slot holds, for anything reported to the host. */
@@ -832,6 +865,7 @@ void b3w_vehicle_substep( float h, void* context );
 void b3w_vehicle_substep( float h, void* context );
 void b3w_vehicle_destroy_world( b3WorldId world );
 void b3w_vehicle_disarm_world( b3WorldId world );
+void b3w_vehicle_settle_world( b3WorldId world );
 
 // --- world ---------------------------------------------------------------
 
@@ -947,7 +981,195 @@ void b3w_destroy_world( int handle )
 	free( world->massDeferred );
 	free( world->massStated );
 	free( world->statedMass );
+	free( world->struck );
 	memset( world, 0, sizeof( World ) );
+}
+
+/** The furthest two machines may close on each other in one step, m. */
+#define IMPACT_TRAVEL 0.1f
+#define IMPACT_PARTS_MAX 8
+
+typedef struct ImpactQuery
+{
+	World* world;
+	uint32_t owner;
+	b3Vec3 velocity;
+	float closing;
+} ImpactQuery;
+
+static bool OnImpactCandidate( b3ShapeId shapeId, void* context )
+{
+	ImpactQuery* q = (ImpactQuery*)context;
+	b3BodyId body = b3Shape_GetBody( shapeId );
+	int slot = (int)(intptr_t)b3Body_GetUserData( body ) - 1;
+	if ( slot < 0 || b3Body_GetType( body ) != b3_dynamicBody )
+	{
+		return true;
+	}
+
+	uint32_t owner = q->world->bodyOwner[slot];
+	if ( owner == 0u || owner == 0xFFFFFFFFu || owner == q->owner )
+	{
+		return true;
+	}
+
+	b3Vec3 v = b3Body_GetLinearVelocity( body );
+	float closing = b3Length( b3Sub( q->velocity, v ) );
+	q->closing = b3MaxFloat( q->closing, closing );
+	return true;
+}
+
+/**
+ * How many steps this tick is split into: 1, unless two machines are about to
+ * meet, and then a power of two.
+ *
+ * Contacts are found once per step. At 24 Hz two tanks closing at 12 m/s are
+ * half a metre inside each other the first time they are seen to touch, deeper
+ * than a wheel is wide, and a solver that pushes each shape out by its nearest
+ * side then pushes some of them out the far one: the two stay hooked together.
+ */
+static int ImpactParts( World* world, float timeStep )
+{
+	float closing = 0.0f;
+	for ( int slot = 0; slot < world->bodySlotCount; slot++ )
+	{
+		uint32_t owner = world->bodyOwner[slot];
+		if ( world->slotHandle[slot] < 0 || owner == 0u || owner == 0xFFFFFFFFu )
+		{
+			continue;
+		}
+
+		b3BodyId body = world->bodies[slot];
+		if ( b3Body_GetType( body ) != b3_dynamicBody || !b3Body_IsAwake( body ) )
+		{
+			continue;
+		}
+
+		b3Vec3 v = b3Body_GetLinearVelocity( body );
+		float travel = b3Length( v ) * timeStep;
+		if ( travel < 0.5f * IMPACT_TRAVEL )
+		{
+			continue;
+		}
+
+		// Within two ticks of touching.
+		b3AABB box = b3Body_ComputeAABB( body );
+		b3Vec3 reach = { 2.0f * travel, 2.0f * travel, 2.0f * travel };
+		box.lowerBound = b3Sub( box.lowerBound, reach );
+		box.upperBound = b3Add( box.upperBound, reach );
+		ImpactQuery q = { world, owner, v, 0.0f };
+		b3World_OverlapAABB( world->id, box, b3DefaultQueryFilter(), OnImpactCandidate, &q );
+		closing = b3MaxFloat( closing, q.closing );
+	}
+
+	int parts = 1;
+	while ( parts < IMPACT_PARTS_MAX && closing * timeStep > IMPACT_TRAVEL * (float)parts )
+	{
+		parts *= 2;
+	}
+	return parts;
+}
+
+static Struck* FindStruck( World* world, int slot, int other )
+{
+	for ( int i = 0; i < world->struckCount; i++ )
+	{
+		Struck* s = world->struck + i;
+		if ( s->slot == slot && s->other == other )
+		{
+			return s;
+		}
+	}
+	return NULL;
+}
+
+/** Keep what the part just stepped did: the next one writes over it. */
+static void KeepStruck( World* world )
+{
+	b3ContactData stack[64];
+	for ( int slot = 0; slot < world->bodySlotCount; slot++ )
+	{
+		if ( world->slotHandle[slot] < 0 )
+		{
+			continue;
+		}
+		b3BodyId id = world->bodies[slot];
+		if ( b3Body_GetType( id ) != b3_dynamicBody || !b3Body_IsAwake( id ) )
+		{
+			continue;
+		}
+		int capacity = b3Body_GetContactCapacity( id );
+		if ( capacity <= 0 )
+		{
+			continue;
+		}
+
+		b3ContactData* data =
+			capacity <= 64 ? stack : (b3ContactData*)CheckedAlloc( sizeof( b3ContactData ) * (size_t)capacity );
+		int count = b3Body_GetContactData( id, data, capacity );
+		for ( int i = 0; i < count; i++ )
+		{
+			b3BodyId a = b3Shape_GetBody( data[i].shapeIdA );
+			bool isA = B3_ID_EQUALS( a, id );
+			b3BodyId otherId = isA ? b3Shape_GetBody( data[i].shapeIdB ) : a;
+			int other = (int)(intptr_t)b3Body_GetUserData( otherId ) - 1;
+			if ( other < 0 )
+			{
+				continue;
+			}
+
+			for ( int m = 0; m < data[i].manifoldCount; m++ )
+			{
+				const b3Manifold* manifold = data[i].manifolds + m;
+				float approachSpeed = 0.0f;
+				for ( int p = 0; p < manifold->pointCount; p++ )
+				{
+					const b3ManifoldPoint* mp = manifold->points + p;
+					if ( mp->totalNormalImpulse > 0.0f )
+					{
+						approachSpeed = b3MaxFloat( approachSpeed, -mp->normalVelocity );
+					}
+				}
+				if ( approachSpeed == 0.0f && b3LengthSquared( manifold->stepImpulse ) == 0.0f )
+				{
+					continue;
+				}
+
+				Struck* s = FindStruck( world, slot, other );
+				if ( s == NULL )
+				{
+					if ( world->struckCount == world->struckCapacity )
+					{
+						int capacityNow = world->struckCapacity > 0 ? 2 * world->struckCapacity : 32;
+						Struck* grown = (Struck*)CheckedAlloc( sizeof( Struck ) * (size_t)capacityNow );
+						if ( world->struckCount > 0 )
+						{
+							memcpy( grown, world->struck, sizeof( Struck ) * (size_t)world->struckCount );
+						}
+						free( world->struck );
+						world->struck = grown;
+						world->struckCapacity = capacityNow;
+					}
+					s = world->struck + world->struckCount++;
+					memset( s, 0, sizeof( Struck ) );
+					s->slot = slot;
+					s->other = other;
+					s->normal = b3MulSV( isA ? 1.0f : -1.0f, manifold->normal );
+				}
+				if ( approachSpeed > s->approachSpeed )
+				{
+					s->approachSpeed = approachSpeed;
+					s->normal = b3MulSV( isA ? 1.0f : -1.0f, manifold->normal );
+				}
+				// A manifold's step impulse is shape B's.
+				s->impulse = b3MulAdd( s->impulse, isA ? -1.0f : 1.0f, manifold->stepImpulse );
+			}
+		}
+		if ( data != stack )
+		{
+			free( data );
+		}
+	}
 }
 
 void b3w_step( int handle, float timeStep, int subStepCount )
@@ -958,14 +1180,37 @@ void b3w_step( int handle, float timeStep, int subStepCount )
 		return;
 	}
 
-	// The step makes pairs from the broad-phase's moves and forgets them: what
-	// arrived since the last step is read first.
-	b3World_VisitMovedBounds( world->id, OnMovedBounds, world );
+	// Equal parts of the same sub-steps, so the solver's work does not change:
+	// only collision detection is paid for again.
+	int parts = ImpactParts( world, timeStep );
+	while ( parts > 1 && subStepCount % parts != 0 )
+	{
+		parts /= 2;
+	}
 
-	b3World_Step( world->id, timeStep, subStepCount );
+	world->struckCount = 0;
+	b3World_HoldForces( world->id, parts > 1 );
+	for ( int i = 0; i < parts; i++ )
+	{
+		// The step makes pairs from the broad-phase's moves and forgets them: what
+		// arrived since the last step is read first.
+		b3World_VisitMovedBounds( world->id, OnMovedBounds, world );
+		if ( i > 0 && i == parts - 1 )
+		{
+			b3World_HoldForces( world->id, false );
+		}
+
+		b3World_Step( world->id, timeStep / (float)parts, subStepCount / parts );
+		if ( i < parts - 1 )
+		{
+			b3w_vehicle_settle_world( world->id );
+			KeepStruck( world );
+		}
+	}
 
 	// The casts this step ran on are spent — see `b3w_vehicle_disarm_world`.
 	b3w_vehicle_disarm_world( world->id );
+	b3w_vehicle_settle_world( world->id );
 }
 
 // --- bodies --------------------------------------------------------------
@@ -1772,6 +2017,30 @@ void b3w_set_gravity_scale( int handle, int body, float scale )
 	b3Body_SetGravityScale( id, scale );
 }
 
+/**
+ * Take a body out of the world, or put it back: its shapes leave the broadphase
+ * and its joints the solver, and nothing collides with it, casts onto it or
+ * steps it until it returns. What it holds (shapes, mass, joints) stays as built.
+ */
+void b3w_set_body_enabled( int handle, int body, int on )
+{
+	BODY_OR_RETURN( id, handle, body )
+	if ( on != 0 )
+	{
+		b3Body_Enable( id );
+	}
+	else
+	{
+		b3Body_Disable( id );
+	}
+}
+
+int b3w_is_body_enabled( int handle, int body )
+{
+	BODY_OR_RETURN( id, handle, body, B3W_UNKNOWN )
+	return b3Body_IsEnabled( id ) ? 1 : 0;
+}
+
 void b3w_keep_awake( int handle, int body )
 {
 	BODY_OR_RETURN( id, handle, body )
@@ -1782,6 +2051,13 @@ void b3w_wake( int handle, int body )
 {
 	BODY_OR_RETURN( id, handle, body )
 	b3Body_SetAwake( id, true );
+}
+
+/* Asleep now, with everything it is joined to or resting on: Box3D sleeps an island whole. */
+void b3w_sleep( int handle, int body )
+{
+	BODY_OR_RETURN( id, handle, body )
+	b3Body_SetAwake( id, false );
 }
 
 int b3w_is_valid( int handle, int body )
@@ -3054,6 +3330,8 @@ int b3w_tyre_presolve( b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos point, b3Ve
 
 /** Defined in vehicle.c: is this a vehicle's tyre? Nothing stands on, picks or places onto one. */
 bool b3w_is_tyre( b3ShapeId shapeId );
+/** Defined in vehicle.c: is this the tyre of a vehicle placed from the network? */
+bool b3w_tyre_is_placed( b3ShapeId shapeId );
 /** Defined in vehicle.c: a tyre never pairs with terrain. */
 bool b3w_tyre_should_pair( b3ShapeId shapeIdA, b3ShapeId shapeIdB );
 
@@ -3140,7 +3418,11 @@ static bool PreSolveDetectOnly( b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos po
 	int a = BodyIndexOfShape( shapeIdA );
 	int b = BodyIndexOfShape( shapeIdB );
 
-	if ( a >= 0 && b >= 0 && a < world->bodySlotCount && b < world->bodySlotCount && world->placed[a] && world->placed[b] )
+	// A placed machine's tyres are placed with it: their wheel bodies have no
+	// slot of their own (`b3w_vehicle_set_placed`).
+	bool aPlaced = ( a >= 0 && a < world->bodySlotCount && world->placed[a] ) || b3w_tyre_is_placed( shapeIdA );
+	bool bPlaced = ( b >= 0 && b < world->bodySlotCount && world->placed[b] ) || b3w_tyre_is_placed( shapeIdB );
+	if ( aPlaced && bPlaced )
 	{
 		return false;
 	}
@@ -3693,6 +3975,11 @@ void b3w_body_set_owner( int handle, int body, unsigned int owner )
 	}
 
 	world->bodyOwner[body] = (uint32_t)owner;
+
+	// The engine's copy of which MACHINE a body is part of: bodies of different
+	// machines look ahead for each other. The player is tagged never-ground and
+	// is no machine; terrain is unowned.
+	b3Body_SetAssemblyId( BodyOf( world, body ), owner == 0xFFFFFFFFu ? 0u : (uint32_t)owner );
 }
 
 /** The owner of a body, by SLOT — what a body's userData carries. 0 when
@@ -3880,7 +4167,8 @@ float b3w_prismatic_translation( int handle, int joint )
 // JavaScript's world handle and body index into the ids it works in.
 // ---------------------------------------------------------------------------
 
-int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter );
+int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter,
+						bool sensorsAreGround );
 /** Defined in vehicle.c: the host set a body's mass; a chassis re-shares to its wheels. */
 void b3w_vehicle_chassis_mass_set( b3BodyId body );
 void b3w_vehicle_prepare( void* vehicle, float dt );
@@ -3889,7 +4177,10 @@ void* b3w_vehicle_get( int handle );
 
 /// The machine's collision filter is stated here, in the same terms the host
 /// gives its structure shapes (category, mask, group), and its tyres wear it.
-int b3w_create_vehicle( int handle, int chassis, int category, int mask, int group )
+/// `castCategory` is the suspension casts' own category: they take for ground
+/// what the machine's mask accepts and what accepts that category, and a
+/// sensor only while `sensorsAreGround`.
+int b3w_create_vehicle( int handle, int chassis, int category, int mask, int group, int castCategory, int sensorsAreGround )
 {
 	World* world = GetWorld( handle );
 	b3BodyId chassisBody = BodyOf( world, SlotOf( world, chassis ) );
@@ -3901,7 +4192,10 @@ int b3w_create_vehicle( int handle, int chassis, int category, int mask, int gro
 	filter.categoryBits = (uint64_t)(uint32_t)category;
 	filter.maskBits = (uint64_t)(uint32_t)mask;
 	filter.groupIndex = group;
-	return b3w_vehicle_create( world->id, handle, chassisBody, filter );
+	b3QueryFilter castFilter = b3DefaultQueryFilter();
+	castFilter.categoryBits = (uint64_t)(uint32_t)castCategory;
+	castFilter.maskBits = (uint64_t)(uint32_t)mask;
+	return b3w_vehicle_create( world->id, handle, chassisBody, filter, castFilter, sensorsAreGround != 0 );
 }
 
 /**
@@ -4064,7 +4358,7 @@ int b3w_body_contacts( int handle, int body, float* out, int capacity )
 
 	b3BodyId id = BodyOf( world, body );
 	int count = b3Body_GetContactCapacity( id );
-	if ( count <= 0 )
+	if ( count <= 0 && world->struckCount == 0 )
 	{
 		return 0;
 	}
@@ -4126,6 +4420,43 @@ int b3w_body_contacts( int handle, int body, float* out, int capacity )
 		}
 	}
 
+	// What the tick's earlier parts saw, on the contact the pair still has or as one of its own, touching.
+	for ( int i = 0; i < world->struckCount; i++ )
+	{
+		const Struck* s = world->struck + i;
+		if ( s->slot != body )
+		{
+			continue;
+		}
+		int otherIndex = HandleOfSlot( world, s->other );
+		float* o = NULL;
+		for ( int k = 0; k < written; k++ )
+		{
+			if ( (int)out[k * 8 + 6] == otherIndex )
+			{
+				o = out + k * 8;
+				break;
+			}
+		}
+		if ( o != NULL )
+		{
+			o[7] = b3MaxFloat( o[7], s->approachSpeed );
+			continue;
+		}
+		if ( written == capacity )
+		{
+			break;
+		}
+		o = out + written * 8;
+		o[0] = s->normal.x;
+		o[1] = s->normal.y;
+		o[2] = s->normal.z;
+		o[3] = o[4] = o[5] = 0.0f;
+		o[6] = (float)otherIndex;
+		o[7] = s->approachSpeed;
+		written++;
+	}
+
 	return written;
 }
 
@@ -4151,7 +4482,7 @@ int b3w_body_pair_impulse( int handle, int body, int other, float* out )
 	b3BodyId id = BodyOf( world, body );
 	b3BodyId otherId = BodyOf( world, other );
 	int capacity = b3Body_GetContactCapacity( id );
-	if ( capacity <= 0 )
+	if ( capacity <= 0 && world->struckCount == 0 )
 	{
 		return 0;
 	}
@@ -4186,6 +4517,15 @@ int b3w_body_pair_impulse( int handle, int body, int other, float* out )
 	{
 		free( data );
 	}
+
+	const Struck* s = FindStruck( world, body, other );
+	if ( s != NULL )
+	{
+		out[0] += s->impulse.x;
+		out[1] += s->impulse.y;
+		out[2] += s->impulse.z;
+		touching = touching > 0 ? touching : 1;
+	}
 	return touching;
 }
 
@@ -4208,7 +4548,7 @@ float b3w_body_max_approach_speed( int handle, int body )
 
 	b3BodyId id = BodyOf( world, body );
 	int count = b3Body_GetContactCapacity( id );
-	if ( count <= 0 )
+	if ( count <= 0 && world->struckCount == 0 )
 	{
 		return 0.0f;
 	}
@@ -4241,6 +4581,14 @@ float b3w_body_max_approach_speed( int handle, int body )
 	if ( data != local )
 	{
 		free( data );
+	}
+
+	for ( int i = 0; i < world->struckCount; i++ )
+	{
+		if ( world->struck[i].slot == body )
+		{
+			best = b3MaxFloat( best, world->struck[i].approachSpeed );
+		}
 	}
 	return best;
 }
@@ -4363,7 +4711,7 @@ static float OnFilteredCastHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, f
 }
 
 int b3w_cast_sphere_filtered( int handle, float cx, float cy, float cz, float radius, float dx, float dy, float dz,
-							  int exclude, float* out )
+							  int categoryBits, int maskBits, int exclude, float* out )
 {
 	World* world = GetWorld( handle );
 	if ( world == NULL )
@@ -4380,8 +4728,16 @@ int b3w_cast_sphere_filtered( int handle, float cx, float cy, float cz, float ra
 	FilteredCastHit ctx = { .closest = { .fraction = 1.0f, .normal = { 0.0f, 1.0f, 0.0f }, .hit = false },
 							.exclude = BodyOf( world, SlotOf( world, exclude ) ) };
 
-	b3World_CastShape( world->id, ( b3Pos ){ cx, cy, cz }, &proxy, ( b3Vec3 ){ dx, dy, dz }, b3DefaultQueryFilter(),
-					   OnFilteredCastHit, &ctx );
+	// The ray's filter (`b3w_cast_ray_filtered`): zero masks mean every shape.
+	b3QueryFilter filter = b3DefaultQueryFilter();
+	if ( maskBits != 0 )
+	{
+		filter.categoryBits = (uint64_t)(uint32_t)categoryBits;
+		filter.maskBits = (uint64_t)(uint32_t)maskBits;
+	}
+
+	b3World_CastShape( world->id, ( b3Pos ){ cx, cy, cz }, &proxy, ( b3Vec3 ){ dx, dy, dz }, filter, OnFilteredCastHit,
+					   &ctx );
 
 	if ( ctx.closest.hit == false )
 	{
@@ -4456,8 +4812,8 @@ static void PushCircle( DebugSink* sink, b3WorldTransform t, b3Vec3 centre, b3Ve
 	for ( int i = 0; i <= segments; i++ )
 	{
 		float angle = ( 2.0f * 3.14159265f * (float)i ) / (float)segments;
-		float ca = cosf( angle ) * radius;
-		float sa = sinf( angle ) * radius;
+		float ca = cmath_cosf( angle ) * radius;
+		float sa = cmath_sinf( angle ) * radius;
 		b3Vec3 local = { centre.x + axisA.x * ca + axisB.x * sa, centre.y + axisA.y * ca + axisB.y * sa,
 						 centre.z + axisA.z * ca + axisB.z * sa };
 		b3Vec3 world = ToWorld( t, local );

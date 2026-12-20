@@ -28,6 +28,7 @@
 
 #include "box3d/box3d.h"
 #include "box3d/math_functions.h"
+#include "cmath.h"
 
 #include <float.h>
 #include <math.h>
@@ -628,6 +629,9 @@ typedef struct
 	float chassisMassAsLeft;
 	/** This vehicle's slot, so a tyre shape can name its wheel. */
 	int handle;
+	/** Placed from the network, as its chassis is (`b3w_set_body_placed`): its
+	 *  tyres solve no contact with another placed body. */
+	bool placed;
 	/**
 	 * The machine's collision filter, which its tyres and treads wear: STATED by
 	 * the host at creation, never read off a chassis shape.
@@ -646,6 +650,21 @@ typedef struct
 	 * then drags on them — and is left to be made on its own.)
 	 */
 	b3Filter filter;
+	/**
+	 * What the suspension's casts take for ground, in the same terms: the
+	 * casts' own category, the host's, and the machine's mask. So a shape
+	 * the machine does not meet (another player's, where the host says
+	 * machines pass through each other) is no ground for its tyres either,
+	 * from either side.
+	 */
+	b3QueryFilter castFilter;
+	/**
+	 * Whether a sensor is ground for the casts. A sensor is a part with no
+	 * solid collider (a Light's slab), and it keeps the engine's filter, so the
+	 * cast filter above cannot refuse it: a machine that meets no other
+	 * machine says false here, and stands on no part of one.
+	 */
+	bool sensorsAreGround;
 } Vehicle;
 
 static b3Vec3 AxisVector( int index )
@@ -831,6 +850,8 @@ typedef struct
 	b3BodyId chassis;
 	uint32_t owner;
 	int worldHandle;
+	/** `Vehicle.sensorsAreGround`. */
+	bool sensorsAreGround;
 	/** The surface filter, applied here rather than after the cast: a hit on a
 	 *  wall must not occupy a slot a drivable surface behind it could use.
 	 *  Judged against the vehicle's GROUND up — see `GroundUp`. */
@@ -1048,6 +1069,11 @@ static float OnWheelHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fr
 	// that with `stop_at_penetration: false`; Box3D has no such option, so the
 	// chassis is skipped by identity — it can never be its own ground.
 	if ( B3_ID_EQUALS( hitBody, ctx->chassis ) )
+	{
+		return -1.0f;
+	}
+
+	if ( ctx->sensorsAreGround == false && b3Shape_IsSensor( shapeId ) )
 	{
 		return -1.0f;
 	}
@@ -1330,7 +1356,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	for ( int i = 0; i < TREAD_SEGMENTS; i++ )
 	{
 		float a = ( 2.0f * 3.14159265358979f * (float)i ) / (float)TREAD_SEGMENTS;
-		b3Vec3 radial = Add3( Scale( t1, r * cosf( a ) ), Scale( t2, r * sinf( a ) ) );
+		b3Vec3 radial = Add3( Scale( t1, r * cmath_cosf( a ) ), Scale( t2, r * cmath_sinf( a ) ) );
 		points[i] = Add3( radial, Scale( axle, half ) );
 		points[i + TREAD_SEGMENTS] = Add3( radial, Scale( axle, -half ) );
 	}
@@ -1343,8 +1369,9 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	WheelCast cast = { .chassis = v->chassis,
 					   .owner = v->owner,
 					   .worldHandle = v->worldHandle,
+					   .sensorsAreGround = v->sensorsAreGround,
 					   .groundUp = groundUp,
-					   .minSurfaceUpFacing = cosf( w->surfaceRejectAngle ),
+					   .minSurfaceUpFacing = cmath_cosf( w->surfaceRejectAngle ),
 					   .hardPoint = source,
 					   .castStart = castStart,
 					   .translation = Scale( direction, raylen + offset ),
@@ -1360,7 +1387,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	 * every triangle, so the three slots, the dedup and the coupled multi-row
 	 * solve below never saw more than one input.
 	 */
-	b3World_CastShapeAll( v->world, castStart, &proxy, Scale( direction, maxToi ), b3DefaultQueryFilter(), OnWheelHit,
+	b3World_CastShapeAll( v->world, castStart, &proxy, Scale( direction, maxToi ), v->castFilter, OnWheelHit,
 						  &cast );
 
 	// Filter: chassis pose. Drop every hit when the suspension does not point
@@ -1381,7 +1408,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	w->info.lastAxleWs = axle;
 	w->info.lastToi = maxToi;
 
-	bool accepted = cast.count > 0 && suspensionDownward > cosf( w->suspensionRejectAngle );
+	bool accepted = cast.count > 0 && suspensionDownward > cmath_cosf( w->suspensionRejectAngle );
 
 	w->info.groundBody = -1;
 	w->info.groundBodyId = b3_nullBodyId;
@@ -1512,7 +1539,7 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 		// there is little to catch up on when the ground returns. ~200 ms TC.
 		float droopLength = w->suspensionRestLength + w->maxSuspensionTravel;
 		float timeConstant = 0.2f;
-		float factor = 1.0f - expf( -dt / timeConstant );
+		float factor = 1.0f - cmath_expf( -dt / timeConstant );
 		w->info.suspensionLength += ( droopLength - w->info.suspensionLength ) * factor;
 		w->info.bottomedOut = false;
 		w->info.bottomOutOvershoot = 0.0f;
@@ -2800,7 +2827,7 @@ static void CreateWheelBody( Vehicle* v, Wheel* w )
 	for ( int i = 0; i < TREAD_SEGMENTS; i++ )
 	{
 		float a = ( 2.0f * 3.14159265358979f * (float)i ) / (float)TREAD_SEGMENTS;
-		b3Vec3 radial = { w->radius * cosf( a ), w->radius * sinf( a ), 0.0f };
+		b3Vec3 radial = { w->radius * cmath_cosf( a ), w->radius * cmath_sinf( a ), 0.0f };
 		ring[i] = Add3( radial, B3_LITERAL( b3Vec3 ){ 0.0f, 0.0f, 0.5f * w->width } );
 		ring[i + TREAD_SEGMENTS] = Add3( radial, B3_LITERAL( b3Vec3 ){ 0.0f, 0.0f, -0.5f * w->width } );
 	}
@@ -3107,7 +3134,7 @@ static void UpdateTyre( Vehicle* v, Wheel* w, int index )
 			for ( int i = 0; i < TREAD_SEGMENTS; i++ )
 			{
 				float a = ( 2.0f * 3.14159265358979f * (float)i ) / (float)TREAD_SEGMENTS;
-				b3Vec3 radial = Add3( Scale( ahead, tread * cosf( a ) ), Scale( up, tread * sinf( a ) ) );
+				b3Vec3 radial = Add3( Scale( ahead, tread * cmath_cosf( a ) ), Scale( up, tread * cmath_sinf( a ) ) );
 				points[count++] = Add3( Add3( hub, radial ), Scale( axle, 0.5f * w->width ) );
 				points[count++] = Add3( Add3( hub, radial ), Scale( axle, -0.5f * w->width ) );
 			}
@@ -3180,6 +3207,15 @@ static bool KeepTyreContact( Vehicle* v, Wheel* w, b3ShapeId other, b3Pos point,
 	if ( tagged > 0 && b3w_owner_of_slot( v->worldHandle, (int)( tagged - 1 ) ) == B3W_OWNER_NEVER_GROUND )
 	{
 		return false;
+	}
+
+	// Another machine's tyre is the tyre's to meet at every angle: the sweep never
+	// stands on one (`OnWheelHit`). Left to the suspension under the wheel, it was
+	// nobody's, and two tanks driven together sank wheel into wheel and stayed
+	// hooked: reversing dragged the other one along.
+	if ( b3w_is_tyre( other ) )
+	{
+		return true;
 	}
 
 	// A surface the wheel's sweep is STANDING ON this tick is the suspension's,
@@ -3842,6 +3878,52 @@ void b3w_vehicle_disarm_world( b3WorldId world )
 }
 
 /**
+ * Put the wheels back on a chassis that the step's continuous collision pulled
+ * back, called as a world's step completes.
+ *
+ * A chassis fast enough to tunnel is swept, and on a hit Box3D moves it back to
+ * the moment of impact (`b3SolveContinuous`). Its joints are not consulted: the
+ * wheel bodies, which touch nothing and so are never swept, stay where the
+ * solver left them, a fraction of the tick's travel ahead of their mounts.
+ * Measured on a car into a crate at 17 m/s: 0.31 m, for two ticks, until the
+ * joint pulled them in — drawn as the wheels leaving the car on every hard hit.
+ *
+ * Each wheel goes back onto the line its joint holds it to, at the travel it
+ * had along it. Its velocity stays: the impact changed no velocity either, the
+ * next step's contact does that. A step with no impact changes nothing here.
+ */
+void b3w_vehicle_settle_world( b3WorldId world )
+{
+	uint32_t stepped = b3StoreWorldId( world );
+
+	for ( int i = 0; i < g_vehicleSlots; i++ )
+	{
+		Vehicle* v = g_vehicles[i];
+		if ( !IsVehicleLive( v ) || b3StoreWorldId( v->world ) != stepped || !b3Body_HadTimeOfImpact( v->chassis ) )
+		{
+			continue;
+		}
+
+		b3WorldTransform chassis = b3Body_GetTransform( v->chassis );
+		for ( int j = 0; j < v->wheelCount; j++ )
+		{
+			Wheel* w = &v->wheels[j];
+			if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+			{
+				continue;
+			}
+
+			b3WorldTransform t = b3Body_GetTransform( w->body );
+			b3Vec3 local = b3InvRotateVector( chassis.q, SubPos( t.p, chassis.p ) );
+			float travel = b3Dot( Sub3( local, w->chassisConnectionPointCs ), w->directionCs );
+			travel = b3ClampFloat( travel, 0.0f, w->suspensionRestLength + w->maxSuspensionTravel );
+			b3Vec3 onLine = Add3( w->chassisConnectionPointCs, Scale( w->directionCs, travel ) );
+			b3Body_SetTransform( w->body, AddPosVec( chassis.p, b3RotateVector( chassis.q, onLine ) ), t.q );
+		}
+	}
+}
+
+/**
  * Release every vehicle belonging to a world, called as that world is destroyed.
  *
  * A vehicle holds a chassis id and nothing owns it but this registry, so without
@@ -4062,7 +4144,8 @@ static int ReserveVehicleSlot( void )
 	return g_vehicleSlots++;
 }
 
-int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter )
+int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Filter filter, b3QueryFilter castFilter,
+						bool sensorsAreGround )
 {
 	int i = ReserveVehicleSlot();
 	if ( i < 0 )
@@ -4081,6 +4164,8 @@ int b3w_vehicle_create( b3WorldId world, int worldHandle, b3BodyId chassis, b3Fi
 	v->indexForwardAxis = 0;
 	v->owner = 0;
 	v->filter = filter;
+	v->castFilter = castFilter;
+	v->sensorsAreGround = sensorsAreGround;
 	return i;
 }
 
@@ -4169,6 +4254,116 @@ void b3w_vehicle_set_velocity( int handle, float vx, float vy, float vz, float w
 		b3Vec3 arm = SubPos( b3Body_GetPosition( w->body ), b3Body_GetPosition( v->chassis ) );
 		b3Body_SetLinearVelocity( w->body, Add3( linear, b3Cross( angular, arm ) ) );
 	}
+}
+
+/**
+ * Change every wheel body's velocity by one rigid change: linear `dv` at the
+ * point `about`, turning `dw` faster. A wheel keeps what the solver gave it and
+ * gains the same change as the body it rides, so a change of zero leaves it
+ * exactly as it was.
+ */
+void b3w_vehicle_add_wheel_velocity( int handle, float dvx, float dvy, float dvz, float dwx, float dwy, float dwz,
+									 double ax, double ay, double az )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+
+	b3Vec3 dv = { dvx, dvy, dvz };
+	b3Vec3 dw = { dwx, dwy, dwz };
+	b3Pos about = { ax, ay, az };
+	for ( int i = 0; i < v->wheelCount; i++ )
+	{
+		Wheel* w = &v->wheels[i];
+		if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+		{
+			continue;
+		}
+		b3Vec3 arm = SubPos( b3Body_GetWorldCenter( w->body ), about );
+		b3Body_SetLinearVelocity( w->body, Add3( b3Body_GetLinearVelocity( w->body ), Add3( dv, b3Cross( dw, arm ) ) ) );
+		b3Body_SetAngularVelocity( w->body, Add3( b3Body_GetAngularVelocity( w->body ), dw ) );
+	}
+}
+
+/**
+ * Mark the vehicle's wheels placed from the network, beside its chassis
+ * (`b3w_set_body_placed`). A wheel body is the vehicle's own, with no slot of
+ * the world's to carry the flag, so the vehicle carries it for its tyres.
+ */
+void b3w_vehicle_set_placed( int handle, int on )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+	v->placed = on != 0;
+}
+
+/**
+ * Take the vehicle's wheel bodies out of the world, or put them back, beside
+ * its chassis (`b3w_set_body_enabled`): a machine too far from anything to be
+ * touched is held whole and costs the step nothing. A wheel body is the
+ * vehicle's own, so the host cannot reach it by a slot. Out of the world the
+ * chassis is not awake, which is what keeps this vehicle out of the step's
+ * placing; its host does not prepare it, so it is never armed.
+ */
+void b3w_vehicle_set_enabled( int handle, int on )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) )
+	{
+		return;
+	}
+	for ( int i = 0; i < v->wheelCount; i++ )
+	{
+		Wheel* w = &v->wheels[i];
+		if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+		{
+			continue;
+		}
+		if ( on != 0 )
+		{
+			b3Body_Enable( w->body );
+		}
+		else
+		{
+			b3Body_Disable( w->body );
+		}
+	}
+}
+
+/** Defined for shim.c's pre-solve: is this the tyre of a placed vehicle? */
+bool b3w_tyre_is_placed( b3ShapeId shapeId )
+{
+	Vehicle* v = NULL;
+	return TyreWheel( shapeId, &v ) != NULL && v->placed;
+}
+
+/** Wheel `index`'s body velocity into `out`: linear x, y, z then angular x, y, z. 0 when it has no body. */
+int b3w_vehicle_wheel_body_velocity( int handle, int index, float* out )
+{
+	Vehicle* v = VehicleAt( handle );
+	if ( v == NULL || !IsVehicleLive( v ) || index < 0 || index >= v->wheelCount )
+	{
+		return 0;
+	}
+	Wheel* w = &v->wheels[index];
+	if ( B3_IS_NULL( w->body ) || !b3Body_IsValid( w->body ) )
+	{
+		return 0;
+	}
+	b3Vec3 l = b3Body_GetLinearVelocity( w->body );
+	b3Vec3 a = b3Body_GetAngularVelocity( w->body );
+	out[0] = l.x;
+	out[1] = l.y;
+	out[2] = l.z;
+	out[3] = a.x;
+	out[4] = a.y;
+	out[5] = a.z;
+	return 1;
 }
 
 void b3w_vehicle_set_owner( int handle, unsigned int owner )
@@ -4596,8 +4791,10 @@ int b3w_vehicle_debug_draw( int worldHandle, float* verts, float* colors, int ca
 					float a0 = ( 2.0f * 3.14159265358979f * (float)k ) / (float)segments;
 					float a1 = ( 2.0f * 3.14159265358979f * (float)( k + 1 ) ) / (float)segments;
 
-					b3Vec3 p0 = Add3( Add3( Scale( u, r * cosf( a0 ) ), Scale( n, r * sinf( a0 ) ) ), Scale( axle, offset ) );
-					b3Vec3 p1 = Add3( Add3( Scale( u, r * cosf( a1 ) ), Scale( n, r * sinf( a1 ) ) ), Scale( axle, offset ) );
+					b3Vec3 p0 = Add3( Add3( Scale( u, r * cmath_cosf( a0 ) ), Scale( n, r * cmath_sinf( a0 ) ) ),
+									  Scale( axle, offset ) );
+					b3Vec3 p1 = Add3( Add3( Scale( u, r * cmath_cosf( a1 ) ), Scale( n, r * cmath_sinf( a1 ) ) ),
+									  Scale( axle, offset ) );
 
 					float* out = verts + used * 3;
 					out[0] = (float)t.p.x + p0.x;

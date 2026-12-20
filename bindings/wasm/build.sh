@@ -7,25 +7,40 @@
 #   box3d-scalar.wasm   the same engine without SIMD, for browsers that refuse
 #                       the v128 opcodes; the consumer picks one at load
 #   box3d.mjs           emscripten's loader glue, shared by both
-#   build.json          which source produced them
+#   build.json          the manifest: a hash of the sources and the emcc behind them
 #
-# Consumers commit those artifacts rather than running this script, so that a
-# checkout builds with nothing but npm. `build.json` is what makes that
-# honest — it records the fork commit and compiler version behind the binary,
-# so a shipped artifact can always be traced back to source.
+# The game commits those artifacts rather than running this script, so that a
+# checkout builds with nothing but npm (`npm run box3d:build` writes them into
+# src/platform/box3d). `build.json` is what makes that honest: it records the
+# hash of every source the binary was built from (scripts/box3d-manifest.mts),
+# and src/test/architecture/wasm-matches-sources.test.ts refuses a tree whose
+# sources no longer hash to it — a C change committed without a rebuild.
 #
-# Requires emsdk at $EMSDK_DIR (default ~/dev/emsdk).
+# Requires emsdk $EMCC_VERSION at $EMSDK_DIR (default ~/emsdk). The version is
+# pinned because the build is byte-reproducible only on one compiler.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
+REPO="$(cd "$ROOT/../.." && pwd)"
+# The simulation's transcendentals (sin, cos, exp, ...): never libm, whose last
+# bit differs by platform. The same algorithms as src/kernel/cmath.ts.
+CMATH="$REPO/native/cmath"
 OUT="${1:-$HERE/dist}"
-EMSDK_DIR="${EMSDK_DIR:-$HOME/dev/emsdk}"
+EMSDK_DIR="${EMSDK_DIR:-$HOME/emsdk}"
+EMCC_VERSION="6.0.6"
 
 # shellcheck disable=SC1091
 source "$EMSDK_DIR/emsdk_env.sh" >/dev/null 2>&1
 
+FOUND="$(emcc --version | head -1 | sed 's/.*replacement + linker emulating GNU ld) //;s/ .*//')"
+if [ "$FOUND" != "$EMCC_VERSION" ]; then
+	echo "build.sh: emcc $FOUND at $EMSDK_DIR; the committed wasm is built with $EMCC_VERSION" >&2
+	exit 1
+fi
+
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 EXPORTS='[
 	"_b3w_create_world","_b3w_destroy_world","_b3w_step",
@@ -37,7 +52,7 @@ EXPORTS='[
 	"_b3w_apply_impulse","_b3w_apply_force","_b3w_apply_torque",
 	"_b3w_mass","_b3w_principal_inertia",
 	"_b3w_body_type","_b3w_set_body_type","_b3w_set_gravity_scale",
-	"_b3w_wake","_b3w_keep_awake","_b3w_is_valid","_b3w_add_capsule_shape",
+	"_b3w_wake","_b3w_sleep","_b3w_keep_awake","_b3w_set_body_enabled","_b3w_is_body_enabled","_b3w_is_valid","_b3w_add_capsule_shape",
 	"_b3w_add_height_field","_b3w_cast_ray_y","_b3w_alloc_floats","_b3w_alloc_bytes","_b3w_heap_in_use",
 	"_b3w_body_slot_count","_b3w_body_slot","_b3w_live_vehicle_count",
 	"_b3w_add_revolute_joint","_b3w_add_prismatic_joint","_b3w_add_weld_joint","_b3w_add_ball_joint","_b3w_joint_force","_b3w_add_motor_joint","_b3w_add_mesh_shape",
@@ -61,7 +76,10 @@ EXPORTS='[
 	"_b3w_vehicle_set_wheel_inertia","_b3w_vehicle_set_wheel_spin","_b3w_vehicle_set_wheel_mass",
 	"_b3w_vehicle_debug_draw","_b3w_vehicle_awake_wheels","_b3w_vehicle_wheel_speeds","_b3w_vehicle_wheel_sleep","_b3w_body_sleep_state",
 	"_b3w_vehicle_place_wheels","_b3w_vehicle_carry_wheels","_b3w_vehicle_footing",
+	"_b3w_vehicle_add_wheel_velocity","_b3w_vehicle_wheel_body_velocity","_b3w_vehicle_set_placed","_b3w_vehicle_set_enabled",
 	"_b3w_vehicle_set_anti_squat","_b3w_set_surface","_b3w_vehicle_wheel_surface",
+	"_cmath_sin","_cmath_cos","_cmath_tan","_cmath_atan","_cmath_atan2","_cmath_asin","_cmath_acos",
+	"_cmath_exp","_cmath_log","_cmath_pow","_cmath_hypot4",
 	"_malloc","_free"
 ]'
 
@@ -77,10 +95,13 @@ emcc \
 	-O3 -flto \
 	$1 \
 	-DNDEBUG \
+	-ffp-contract=off \
 	-std=gnu17 \
 	-I"$ROOT/include" \
 	-I"$ROOT/src" \
+	-I"$CMATH" \
 	"$ROOT"/src/*.c \
+	"$CMATH/cmath.c" \
 	"$HERE/shim.c" \
 	"$HERE/vehicle.c" \
 	-o "$2/box3d.mjs" \
@@ -109,32 +130,9 @@ if ! cmp -s "$OUT/box3d.mjs" "$SCALAR/box3d.mjs"; then
 fi
 cp "$SCALAR/box3d.wasm" "$OUT/box3d-scalar.wasm"
 
-# Provenance or nothing. Built outside a checkout — from a `git archive` tarball,
-# say — `rev-parse` writes an empty commit and the `status` test sees no changes,
-# so the file claims `"dirty": false` while recording no source at all. That is
-# worse than refusing: it is the one field a reader trusts to trace a binary back.
-# `BUILD_COMMIT` is the escape hatch, and it exists for one real job: verifying a
-# shipped binary by building the same revision from a `git archive` tarball and
-# comparing hashes. That tarball has no `.git`, so without this the check the
-# guard protects would be the check the guard prevents.
-COMMIT="${BUILD_COMMIT:-}"
-if [ -z "$COMMIT" ] && ! COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"; then
-	COMMIT=""
-fi
-if [ -z "$COMMIT" ]; then
-	echo "build.sh: $ROOT is not a git checkout and BUILD_COMMIT is unset, so the" >&2
-	echo "          artifact cannot record what produced it. Pass BUILD_COMMIT=<sha>." >&2
-	exit 1
-fi
-
-cat > "$OUT/build.json" <<EOF
-{
-	"source": "$(git -C "$ROOT" remote get-url origin 2>/dev/null || echo unknown)",
-	"commit": "$COMMIT",
-	"dirty": $(test -n "${BUILD_COMMIT:-}" && echo false || { test -n "$(git -C "$ROOT" status --porcelain)" && echo true || echo false; }),
-	"emcc": "$(emcc --version | head -1 | sed 's/.*replacement + linker emulating GNU ld) //;s/ .*//')"
-}
-EOF
+# Provenance from the files themselves, not from git: the shared tree is never
+# clean, so a commit and a dirty flag would describe somebody else's edits.
+(cd "$REPO" && npx --no-install tsx scripts/box3d-manifest.mts "$OUT" "$EMCC_VERSION")
 
 echo "built into $OUT:"
 ls -la "$OUT"

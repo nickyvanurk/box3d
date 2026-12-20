@@ -292,6 +292,8 @@ typedef struct b3World
 	uint16_t worldId;
 
 	bool enableSleep;
+	// Forces on a body outlive the step: a tick split into several steps (b3World_HoldForces).
+	bool holdForces;
 
 	// This indicates there is a world write operation in progress. This is for debugging and
 	// not a real mutex. This should have minimal performance impact.

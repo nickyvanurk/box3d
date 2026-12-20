@@ -68,6 +68,10 @@ typedef void b3MovedBoundsFcn( int bodyIndex, b3AABB bounds, void* context );
 /// `b3ShapeDef::invokeContactCreation` (the default): the broad-phase does not buffer a static proxy otherwise.
 B3_API void b3World_VisitMovedBounds( b3WorldId worldId, b3MovedBoundsFcn* fcn, void* context );
 
+/// While set, a step leaves the forces applied to each body in place, so one tick can be several
+/// steps under the same forces. Clear it before the last of them.
+B3_API void b3World_HoldForces( b3WorldId worldId, bool flag );
+
 /// Get the body events for the current time step. The event data is transient. Do not store a reference to this data.
 B3_API b3BodyEvents b3World_GetBodyEvents( b3WorldId worldId );
 
@@ -539,6 +543,11 @@ B3_API void b3Body_SetUserData( b3BodyId bodyId, void* userData );
 /// Get the user data stored in a body
 B3_API void* b3Body_GetUserData( b3BodyId bodyId );
 
+/// Set the machine a body is part of (0 for none). Two dynamic bodies of different machines
+/// look ahead for each other by their relative travel, and a sweep leaves such a pair to the
+/// solver once it has manifold points; bodies of one machine, or without one, do neither.
+B3_API void b3Body_SetAssemblyId( b3BodyId bodyId, uint32_t assemblyId );
+
 /// Get the world position of a body. This is the location of the body origin.
 B3_API b3Pos b3Body_GetPosition( b3BodyId bodyId );
 
@@ -751,6 +760,9 @@ B3_API void b3Body_SetBullet( b3BodyId bodyId, bool flag );
 
 /// Is this body a bullet?
 B3_API bool b3Body_IsBullet( b3BodyId bodyId );
+
+/// Did the last step's continuous collision pull this body back to a time of impact?
+B3_API bool b3Body_HadTimeOfImpact( b3BodyId bodyId );
 
 /// Allow this body to rotate fast. Useful for axially symmetric bodies, such as vehicle wheels.
 /// Normally rotation speed is clamped to improve CCD. However, this clamping is unnecessary for

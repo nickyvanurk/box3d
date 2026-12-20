@@ -327,6 +327,10 @@ typedef struct b3ContinuousContext
 	// World base for re-centering sweeps. Keeps TOI in float precision far from the origin.
 	b3Pos base;
 	float fraction;
+	// The soonest solid hit's body when it can move, else B3_NULL_INDEX, and the pair's closing travel along its normal.
+	int toiTargetId;
+	uint16_t toiTargetGeneration;
+	float toiLookAhead;
 	b3SensorHit sensorHits[B2_MAX_CONTINUOUS_SENSOR_HITS];
 	float sensorFractions[B2_MAX_CONTINUOUS_SENSOR_HITS];
 	int sensorCount;
@@ -338,7 +342,42 @@ typedef struct b3ContinuousContext
 	int rootIterations;
 } b3ContinuousContext;
 
+// How far one body moves relative to the other in this step, from velocities: a body
+// already swept has center0 == center and reads as still. Turning is left out: a long
+// machine's corner outruns the look-ahead at half a radian a second, and the corners of
+// two machines leaning on each other are in contact already.
+static float b3RelativeTravel( b3World* world, b3Body* bodyA, b3Body* bodyB )
+{
+	b3BodyState* stateA = b3GetBodyState( world, bodyA );
+	b3BodyState* stateB = b3GetBodyState( world, bodyB );
+	b3Vec3 vA = stateA != NULL ? stateA->linearVelocity : b3Vec3_zero;
+	b3Vec3 vB = stateB != NULL ? stateB->linearVelocity : b3Vec3_zero;
+	return world->inv_dt > 0.0f ? b3Length( b3Sub( vA, vB ) ) / world->inv_dt : 0.0f;
+}
+
 // This is called from b3DynamicTree_Query for continuous collision
+// Whether the narrow phase gave these two shapes of the body manifold points this
+// step. The fast body's contact list is short (a car's few neighbours), and the
+// contact flags are not written while the sweeps run.
+static bool b3HasTouchingContact( b3World* world, b3Body* body, int shapeIdA, int shapeIdB )
+{
+	int contactKey = body->headContactKey;
+	while ( contactKey != B3_NULL_INDEX )
+	{
+		b3Contact* contact = b3Array_Get( world->contacts, contactKey >> 1 );
+		bool samePair = ( contact->shapeIdA == shapeIdA && contact->shapeIdB == shapeIdB ) ||
+						( contact->shapeIdA == shapeIdB && contact->shapeIdB == shapeIdA );
+		if ( samePair )
+		{
+			return ( contact->flags & b3_contactTouchingFlag ) != 0;
+		}
+
+		contactKey = contact->edges[contactKey & 1].nextKey;
+	}
+
+	return false;
+}
+
 static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* context )
 {
 	B3_UNUSED( proxyId );
@@ -441,8 +480,31 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
 		}
 	}
 
-	// Skip filtered bodies
+	// A pair of different machines the narrow phase already gave manifold points this
+	// step is the discrete solver's too, whether touching or a speculative look-ahead:
+	// such bodies look ahead by the step's relative travel, so a car catching another at
+	// walking pace is pushed by the solver, and a sweep stopping it at the touch would
+	// only cost the push. Static and kinematic targets, and a machine's own parts, keep their sweep.
 	b3Body* fastBody = b3Array_Get( world->bodies, fastBodySim->bodyId );
+	if ( body->type == b3_dynamicBody && b3AreDifferentAssemblies( fastBody, body ) &&
+		 b3HasTouchingContact( world, fastBody, fastShape->id, shapeId ) )
+	{
+		return true;
+	}
+
+	// And so is a pair that barely moves relative to each other, whatever the ground
+	// speed of both. The sweep halts one body part way and leaves the other at the end
+	// of its step: of two tanks pushing along at 23 m/s, a metre a step, the one in
+	// front was halted by the one behind, which landed half a metre inside it and
+	// stayed hooked there. Nothing tunnels within the margin the narrow phase looks
+	// ahead by.
+	if ( body->type == b3_dynamicBody && b3AreDifferentAssemblies( fastBody, body ) &&
+		 b3RelativeTravel( world, fastBody, body ) <= B3_MAX_AABB_MARGIN )
+	{
+		return true;
+	}
+
+	// Skip filtered bodies
 	canCollide = b3ShouldBodiesCollide( world, fastBody, body );
 	if ( canCollide == false )
 	{
@@ -506,6 +568,35 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
 		{
 			fastBodySim->flags |= b3_hadTimeOfImpact;
 			continuousContext->fraction = output.fraction;
+
+			// Travel from velocities, not the target's sweep: a target that was safe to advance,
+			// or a bullet already swept, has center0 == center and reads as still. A sooner hit
+			// found later in this query overwrites both, so the soonest hit's fraction is used.
+			if ( body->type != b3_dynamicBody || b3AreDifferentAssemblies( fastBody, body ) == false )
+			{
+				continuousContext->toiTargetId = B3_NULL_INDEX;
+				continuousContext->toiLookAhead = 0.0f;
+			}
+			else
+			{
+				b3World* world = continuousContext->world;
+				b3BodyState* fastState = b3GetBodyState( world, fastBody );
+				b3BodyState* targetState = b3GetBodyState( world, body );
+				b3Vec3 vFast = fastState != NULL ? fastState->linearVelocity : b3Vec3_zero;
+				b3Vec3 vTarget = targetState != NULL ? targetState->linearVelocity : b3Vec3_zero;
+				float dt = world->inv_dt > 0.0f ? 1.0f / world->inv_dt : 0.0f;
+
+				// The next step must bridge what the target travels after the hit and what the
+				// pair closes over the step. Capped at the smaller body's size: a margin of
+				// metres would let the manifold pick a face on a pass that never touches.
+				float targetTravelLeft = ( 1.0f - output.fraction ) * b3AbsFloat( b3Dot( vTarget, output.normal ) ) * dt;
+				float closingTravel = b3AbsFloat( b3Dot( b3Sub( vFast, vTarget ), output.normal ) ) * dt;
+				float size = b3MinFloat( b3Length( fastBodySim->maxExtent ), b3Length( b3GetBodySim( world, body )->maxExtent ) );
+				continuousContext->toiTargetId = shape->bodyId;
+				continuousContext->toiTargetGeneration = body->generation;
+				continuousContext->toiLookAhead = b3MinFloat( targetTravelLeft + closingTravel, size );
+			}
+
 			continuousContext->distanceIterations = b3MaxInt( continuousContext->distanceIterations, output.distanceIterations );
 			continuousContext->pushBackIterations = b3MaxInt( continuousContext->pushBackIterations, output.pushBackIterations );
 			continuousContext->rootIterations = b3MaxInt( continuousContext->rootIterations, output.rootIterations );
@@ -559,6 +650,8 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext* 
 	context.base = base;
 	context.fastBodySim = fastBodySim;
 	context.fraction = 1.0f;
+	context.toiTargetId = B3_NULL_INDEX;
+	context.toiTargetGeneration = 0;
 
 	bool isBullet = ( fastBodySim->flags & b3_isBullet ) != 0;
 
@@ -619,6 +712,9 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext* 
 		fastBodySim->center = center;
 		fastBodySim->rotation0 = q;
 		fastBodySim->center0 = center;
+		fastBodySim->toiTargetId = context.toiTargetId;
+		fastBodySim->toiTargetGeneration = context.toiTargetGeneration;
+		fastBodySim->toiLookAhead = context.toiLookAhead;
 
 		// The move event was written before CCD, so correct it with the impact pose
 		b3BodyMoveEvent* event = b3Array_Get( world->bodyMoveEvents, bodySimIndex );
@@ -791,8 +887,11 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
 		moveEvents[simIndex].fellAsleep = false;
 
 		// reset applied force and torque
-		sim->force = b3Vec3_zero;
-		sim->torque = b3Vec3_zero;
+		if ( world->holdForces == false )
+		{
+			sim->force = b3Vec3_zero;
+			sim->torque = b3Vec3_zero;
+		}
 
 		// If you hit this then it means you deferred mass computation but never called b3Body_ApplyMassFromShapes
 		// or b3Body_SetMassData.

@@ -266,6 +266,7 @@ b3BodyId b3CreateBody( b3WorldId worldId, const b3BodyDef* def )
 
 	b3Body* body = b3Array_Get( world->bodies, bodyId );
 	body->userData = def->userData;
+	body->assemblyId = 0;
 	body->setIndex = setId;
 	body->localIndex = set->bodySims.count - 1;
 	body->generation += 1;
@@ -1680,6 +1681,13 @@ void b3Body_SetUserData( b3BodyId bodyId, void* userData )
 	body->userData = userData;
 }
 
+void b3Body_SetAssemblyId( b3BodyId bodyId, uint32_t assemblyId )
+{
+	b3World* world = b3GetWorld( bodyId.world0 );
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+	body->assemblyId = assemblyId;
+}
+
 void* b3Body_GetUserData( b3BodyId bodyId )
 {
 	b3World* world = b3GetWorld( bodyId.world0 );
@@ -2357,6 +2365,18 @@ bool b3Body_IsBullet( b3BodyId bodyId )
 	b3World* world = b3GetWorld( bodyId.world0 );
 	b3Body* body = b3GetBodyFullId( world, bodyId );
 	return ( body->flags & b3_isBullet ) != 0;
+}
+
+bool b3Body_HadTimeOfImpact( b3BodyId bodyId )
+{
+	b3World* world = b3GetWorld( bodyId.world0 );
+	b3Body* body = b3GetBodyFullId( world, bodyId );
+
+	// The sim's flag, not the body's: `b3FinalizeBodiesTask` copies the flags onto
+	// the body before the continuous solve sets this one, so the body's copy is a
+	// step late.
+	b3BodySim* sim = b3GetBodySim( world, body );
+	return ( sim->flags & b3_hadTimeOfImpact ) != 0;
 }
 
 void b3Body_AllowFastRotation(b3BodyId bodyId, bool flag)
