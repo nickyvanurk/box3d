@@ -2321,10 +2321,21 @@ static void b3UpdateMultipliers( b3AvbdSolver* solver, b3BodyState* states )
 		for ( int j = 0; j < constraint->rowCount; ++j )
 		{
 			rows[j].impulse = impulses[j];
-			if ( rows[j].soft == false )
+			if ( rows[j].soft )
 			{
-				rows[j].lambda += rows[j].step * ( impulses[j] - rows[j].lambda );
+				continue;
 			}
+
+			// A contact's multiplier holds what keeps it from going further in, and at most one push out of the
+			// overlap on top. Without the cap, a body wedged between contacts that can not all push out at once (a
+			// player inside a hull) winds the multiplier up step after step, and the machine is flung when it lets go.
+			float target = impulses[j];
+			if ( rows[j].type == b3_avbdNormal && rows[j].bias < 0.0f )
+			{
+				float hold = b3MaxFloat( target + rows[j].penalty * rows[j].bias, 0.0f );
+				target = b3MinFloat( target, hold - rows[j].mass * rows[j].bias );
+			}
+			rows[j].lambda += rows[j].step * ( target - rows[j].lambda );
 		}
 	}
 }

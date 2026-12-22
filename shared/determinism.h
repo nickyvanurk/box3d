@@ -91,8 +91,8 @@ void DestroyQuerySpawn( QuerySpawnData* data );
 #define FALLING_HINGE_SLEEP_STEP 314
 #define FALLING_HINGE_HASH 0x9366EADA
 #else
-#define FALLING_HINGE_SLEEP_STEP 275
-#define FALLING_HINGE_HASH 0x757BCB79
+#define FALLING_HINGE_SLEEP_STEP 322
+#define FALLING_HINGE_HASH 0x73D228DB
 #endif
 
 typedef struct FallingHingeData
