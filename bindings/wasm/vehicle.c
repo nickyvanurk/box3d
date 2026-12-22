@@ -1054,13 +1054,11 @@ static bool IsUnderTheWheel( const WheelCast* ctx, b3Pos point, b3Vec3 normal, f
 	return b3Dot( toPoint, ctx->suspensionDown ) >= UNDER_THE_WHEEL_COS * length;
 }
 
-static float OnWheelHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fraction, uint64_t userMaterialId,
-						 int triangleIndex, int childIndex, void* context )
+// Whether a shape could ever be ground for this wheel. Asked BEFORE the cast tests the shape: a machine's own blocks are
+// all around its wheels, and casting against each of them only to drop the answer was most of what a wheel cost.
+static bool CanBeWheelGround( b3ShapeId shapeId, void* context )
 {
-	(void)triangleIndex;
-	(void)childIndex;
-
-	WheelCast* ctx = (WheelCast*)context;
+	const WheelCast* ctx = (const WheelCast*)context;
 	int body = BodyIndexOfShapeV( shapeId );
 	b3BodyId hitBody = b3Shape_GetBody( shapeId );
 
@@ -1070,16 +1068,15 @@ static float OnWheelHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fr
 	// chassis is skipped by identity — it can never be its own ground.
 	if ( B3_ID_EQUALS( hitBody, ctx->chassis ) )
 	{
-		return -1.0f;
+		return false;
 	}
 
 	if ( ctx->sensorsAreGround == false && b3Shape_IsSensor( shapeId ) )
 	{
-		return -1.0f;
+		return false;
 	}
 
-	// The vehicle's own structure and the player are not ground either. Return
-	// -1 so the cast keeps looking past them rather than stopping.
+	// The vehicle's own structure and the player are not ground either.
 	//
 	// Owner 0 means "unowned" — terrain and loose world geometry — and is always
 	// drivable. B3W_OWNER_NEVER_GROUND is the host's way of saying a body is
@@ -1089,9 +1086,22 @@ static float OnWheelHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fr
 		uint32_t owner = b3w_owner_of_slot( ctx->worldHandle, body );
 		if ( owner != 0 && ( owner == ctx->owner || owner == B3W_OWNER_NEVER_GROUND ) )
 		{
-			return -1.0f;
+			return false;
 		}
 	}
+
+	return true;
+}
+
+static float OnWheelHit( b3ShapeId shapeId, b3Pos point, b3Vec3 normal, float fraction, uint64_t userMaterialId,
+						 int triangleIndex, int childIndex, void* context )
+{
+	(void)triangleIndex;
+	(void)childIndex;
+
+	WheelCast* ctx = (WheelCast*)context;
+	int body = BodyIndexOfShapeV( shapeId );
+	b3BodyId hitBody = b3Shape_GetBody( shapeId );
 
 	// Terrain is noted before any of the tests below can refuse it: refused
 	// terrain is exactly what the tread exists for.
@@ -1387,8 +1397,8 @@ static void ShapeCastWheel( Vehicle* v, int wheelId, float dt, b3Vec3 groundUp )
 	 * every triangle, so the three slots, the dedup and the coupled multi-row
 	 * solve below never saw more than one input.
 	 */
-	b3World_CastShapeAll( v->world, castStart, &proxy, Scale( direction, maxToi ), v->castFilter, OnWheelHit,
-						  &cast );
+	b3World_CastShapeAll( v->world, castStart, &proxy, Scale( direction, maxToi ), v->castFilter, CanBeWheelGround,
+						  OnWheelHit, &cast );
 
 	// Filter: chassis pose. Drop every hit when the suspension does not point
 	// broadly INTO the ground — sideways, nose-standing or inverted, where a

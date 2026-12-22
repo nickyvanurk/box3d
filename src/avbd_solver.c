@@ -17,6 +17,11 @@
 //   second order.
 //
 // It runs on one thread. The result does not depend on the worker count.
+//
+// Most of what makes it fast is work it does not repeat. Within a substep a matrix changes only where a limit switches
+// on or off, so a factorization is kept and only the branches that changed are done again. A constraint is evaluated
+// once per velocity. Rows are packed four wide. None of this changes a bit of the result, and it should stay that way:
+// the order of every sum is the order of the plain method.
 
 #include "avbd_solver.h"
 
@@ -30,6 +35,7 @@
 #include "math_internal.h"
 #include "physics_world.h"
 #include "platform.h"
+#include "simd.h"
 #include "solver_set.h"
 
 #include <float.h>
@@ -37,6 +43,8 @@
 #include <string.h>
 
 #define B3_AVBD_MAX_JOINT_ROWS 16
+#define B3_AVBD_MAX_CONTACT_ROWS ( B3_MAX_MANIFOLD_POINTS + 6 )
+#define B3_AVBD_WIDE_COUNT( rowCount ) ( ( ( rowCount ) + 3 ) >> 2 )
 
 // Iterations per substep, and more of them after the positions have moved
 #define B3_AVBD_ITERATIONS 2
@@ -80,30 +88,28 @@ typedef enum b3AvbdRowType
 	b3_avbdRolling,
 } b3AvbdRowType;
 
+// A row as it is built. The solver iterates on the packed copy, see b3AvbdWide.
 typedef struct b3AvbdRow
 {
 	// The residual is dot(axis, vB - vA) + dot(angularB, wB) - dot(angularA, wA) + bias
+	// Each vector is loaded four wide together with the number after it.
 	b3Vec3 axis;
-	b3Vec3 angularA;
-	b3Vec3 angularB;
 	float bias;
+	b3Vec3 angularA;
 
 	// The bias once positions have moved: without the error correction, which must not stay in the velocity
 	float relaxBias;
+	b3Vec3 angularB;
 
 	// Multiplier. Stays zero for springs, which have a finite penalty and nothing left to take up.
 	float lambda;
 
-	// Penalty, in mass units
-	float penalty;
+	// The penalty is mass * stiffness / compliance
+	float stiffness;
+	float compliance;
 	float lower, upper;
-	float mass;
 	float leverArm;
-
 	float step;
-
-	// Impulse applied by this row in the latest evaluation
-	float impulse;
 
 	// Where the impulse is kept between steps
 	float* store;
@@ -112,14 +118,48 @@ typedef struct b3AvbdRow
 	uint8_t span;
 	bool soft;
 
-	// What the latest primal step assumed: an impulse, and how it answers to a change of the residual
-	float stepResidual;
-	float stepImpulse;
-	float stepStiffness;
-
 	// Largest impulse a bounce may have, zero for every other row
 	float cap;
 } b3AvbdRow;
+
+// Four rows of one constraint. Unused lanes are zero.
+typedef struct b3AvbdWide
+{
+	float axisX[4], axisY[4], axisZ[4];
+	float angularAX[4], angularAY[4], angularAZ[4];
+	float angularBX[4], angularBY[4], angularBZ[4];
+	float bias[4];
+	float lambda[4];
+	float penalty[4];
+
+	// Limits of the impulse. Only for rows that are limited on their own, see b3AvbdConstraint::ballMask.
+	float lower[4], upper[4];
+
+	// Lever arm of a contact normal, or the radius of a ball
+	float reach[4];
+
+	// Stiffness in the factored matrix of a body that is solved on its own, for side A and B
+	float sideStiffness[2][4];
+
+	// Residual at the current velocities, see b3AvbdConstraint::fresh
+	float residual[4];
+
+	// Impulse applied in the latest evaluation
+	float impulse[4];
+
+	// What the latest primal step assumed: an impulse, and how it answers to a change of the residual
+	float stepResidual[4];
+	float stepImpulse[4];
+	float stepStiffness[4];
+
+	// Share of the remaining error the multiplier takes up, zero for springs
+	float step[4];
+	float relaxBias[4];
+	float mass[4];
+
+	uint8_t type[4];
+	uint8_t span[4];
+} b3AvbdWide;
 
 typedef struct b3AvbdConstraint
 {
@@ -127,6 +167,19 @@ typedef struct b3AvbdConstraint
 	int indexB;
 	int rowStart;
 	int rowCount;
+	int wideStart;
+
+	// Rows that are contact normals
+	uint32_t normalMask;
+
+	// First row of every span that is limited by its length
+	uint32_t ballMask;
+
+	// Some row has a limit
+	bool limited;
+
+	// The body on this side can turn
+	bool rotates[2];
 	float friction;
 	float rollingResistance;
 
@@ -137,6 +190,15 @@ typedef struct b3AvbdConstraint
 
 	// Some row was at a limit in the latest primal step
 	bool clamped;
+
+	// Everything free it touches is solved in one place, so its velocities stay put between a solve and the next
+	bool owned;
+
+	// The packed residuals are for the current velocities and biases
+	bool fresh;
+
+	// And so are the packed impulses, for the current multipliers
+	bool evaluated;
 
 	// Load that limits friction, carried from step to step, with the latest miss and correction rate
 	float normalLoad;
@@ -165,7 +227,21 @@ typedef struct b3AvbdBody
 
 	// Part of an island too large to solve exactly
 	bool swept;
+
+	// The kept factorization belongs to the current jacobians
+	bool factored;
 } b3AvbdBody;
+
+// 6x6, padded so that the linear and angular parts are four wide each. Column i of a part is lane B3_LANE( i ).
+typedef float b3Matrix6[6][8];
+#define B3_LANE( i ) ( ( i ) + ( ( i ) > 2 ? 1 : 0 ) )
+
+// Kept factorization of a body that is solved on its own
+typedef struct b3BodyFactor
+{
+	b3Matrix6 block;
+	float inverse[8];
+} b3BodyFactor;
 
 // Bodies held together by joints. Solving their shared rigid motion as one more block is what lets a machine
 // carry its weight in a couple of sweeps, and it keeps the momentum of a machine in free flight exact.
@@ -177,6 +253,9 @@ typedef struct b3AvbdGroup
 	int bodyStart, bodyCount;
 	int refStart, refCount;
 	bool rotates;
+
+	// Nothing free outside the group touches it
+	bool isolated;
 
 	// Sparse factorization over the group, or NULL when the group is too large and its bodies are swept instead
 	struct b3GroupFactor* factor;
@@ -208,9 +287,23 @@ typedef struct b3GroupFactor
 	// For each constraint: node of A, node of B, off diagonal block
 	int* slots;
 
-	// 6x6, lower triangle valid on the diagonal
-	float ( *blocks )[6][6];
-	float ( *rhs )[6];
+	// Diagonal blocks, one per node. Only the lower triangle is valid and each row of the block holds one of its
+	// columns.
+	b3Matrix6* diagonals;
+	float ( *inverses )[8];
+
+	// Off diagonal blocks by row, by column, and by column with the diagonal divided out
+	b3Matrix6* blocks;
+	b3Matrix6* transposes;
+	b3Matrix6* solved;
+
+	// What each pair of blocks takes from its target, or NULL when there are too many to be worth keeping
+	b3Matrix6* updates;
+
+	float ( *rhs )[8];
+
+	// Nodes whose column must be put together and eliminated again
+	bool* dirty;
 } b3GroupFactor;
 
 struct b3AvbdSolver
@@ -233,8 +326,14 @@ struct b3AvbdSolver
 	b3AvbdConstraint* constraints;
 	int constraintCount;
 	b3AvbdRow* rows;
+	b3AvbdWide* wides;
+
+	// The rows of joints follow those of contacts, and are laid out again every substep
+	int jointRowStart;
+	int jointWideStart;
 
 	b3AvbdBody* bodies;
+	b3BodyFactor* bodyFactors;
 	int bodyCount;
 
 	// constraint index * 2 + (1 if the body is body B)
@@ -292,7 +391,9 @@ b3AvbdSolver* b3CreateAvbdSolver( b3World* world, b3StepContext* context )
 
 	int bodyCount = context->awakeBodyCount;
 	int constraintCapacity = manifoldCount + jointCount;
-	int rowCapacity = manifoldCount * ( B3_MAX_MANIFOLD_POINTS + 6 ) + jointCount * B3_AVBD_MAX_JOINT_ROWS;
+	int rowCapacity = manifoldCount * B3_AVBD_MAX_CONTACT_ROWS + jointCount * B3_AVBD_MAX_JOINT_ROWS;
+	int wideCapacity = manifoldCount * B3_AVBD_WIDE_COUNT( B3_AVBD_MAX_CONTACT_ROWS ) +
+					   jointCount * B3_AVBD_WIDE_COUNT( B3_AVBD_MAX_JOINT_ROWS );
 
 	int sizes[] = {
 		b3AvbdAlign( sizeof( b3AvbdSolver ) ),
@@ -309,6 +410,8 @@ b3AvbdSolver* b3CreateAvbdSolver( b3World* world, b3StepContext* context )
 		b3AvbdAlign( bodyCount * sizeof( int ) ),
 		b3AvbdAlign( 2 * constraintCapacity * sizeof( int ) ),
 		b3AvbdAlign( bodyCount * sizeof( b3Vec3 ) ),
+		b3AvbdAlign( wideCapacity * sizeof( b3AvbdWide ) ),
+		b3AvbdAlign( bodyCount * sizeof( b3BodyFactor ) ),
 	};
 
 	int total = 0;
@@ -348,6 +451,10 @@ b3AvbdSolver* b3CreateAvbdSolver( b3World* world, b3StepContext* context )
 	solver->groupRefs = (int*)cursor;
 	cursor += sizes[12];
 	solver->arms = (b3Vec3*)cursor;
+	cursor += sizes[13];
+	solver->wides = (b3AvbdWide*)cursor;
+	cursor += sizes[14];
+	solver->bodyFactors = (b3BodyFactor*)cursor;
 
 	solver->bodyCount = bodyCount;
 
@@ -401,9 +508,9 @@ void b3DestroyAvbdSolver( b3World* world, b3AvbdSolver* solver )
 
 static void b3GetJointBodies( b3JointSim* joint, int* indexA, int* indexB )
 {
-#define B3_JOINT_BODIES( MEMBER )                                                                                                \
-	*indexA = joint->MEMBER.indexA;                                                                                              \
-	*indexB = joint->MEMBER.indexB;                                                                                              \
+#define B3_JOINT_BODIES( MEMBER )                                                                                      \
+	*indexA = joint->MEMBER.indexA;                                                                                    \
+	*indexB = joint->MEMBER.indexB;                                                                                    \
 	break
 
 	switch ( joint->type )
@@ -462,20 +569,12 @@ typedef struct b3RowBuilder
 	b3Vec3 curve;
 } b3RowBuilder;
 
-static float b3GetRowMass( const b3JointSim* base, b3Vec3 axis, b3Vec3 angularA, b3Vec3 angularB )
-{
-	float k = ( base->invMassA + base->invMassB ) * b3Dot( axis, axis ) + b3Dot( angularA, b3MulMV( base->invIA, angularA ) ) +
-			  b3Dot( angularB, b3MulMV( base->invIB, angularB ) );
-	return k > 0.0f ? 1.0f / k : 0.0f;
-}
-
 static b3AvbdRow* b3PushRow( b3RowBuilder* b, b3Vec3 axis, b3Vec3 angularA, b3Vec3 angularB, float bias, float* store )
 {
 	B3_ASSERT( b->count < B3_AVBD_MAX_JOINT_ROWS );
 	b3AvbdRow* row = b->rows + b->count;
 	b->count += 1;
 
-	float mass = b3GetRowMass( b->base, axis, angularA, angularB );
 	*row = (b3AvbdRow){
 		.axis = axis,
 		.angularA = angularA,
@@ -483,12 +582,11 @@ static b3AvbdRow* b3PushRow( b3RowBuilder* b, b3Vec3 axis, b3Vec3 angularA, b3Ve
 		.bias = bias,
 		.relaxBias = bias,
 		.lambda = *store,
-		.penalty = B3_AVBD_JOINT_PENALTY * mass,
+		.stiffness = B3_AVBD_JOINT_PENALTY,
+		.compliance = 1.0f,
 		.step = B3_AVBD_JOINT_DUAL_RATE,
 		.lower = -FLT_MAX,
 		.upper = FLT_MAX,
-		.mass = mass,
-		.impulse = *store,
 		.store = store,
 		.type = b3_avbdBox,
 		.span = 1,
@@ -513,7 +611,9 @@ static void b3SoftenRow( b3AvbdRow* row, b3Softness softness, float c )
 	row->lambda = 0.0f;
 	row->bias = softness.biasRate * c;
 	row->relaxBias = row->bias;
-	row->penalty = softness.impulseScale > 0.0f ? row->mass * softness.massScale / softness.impulseScale : 0.0f;
+	bool springs = softness.impulseScale > 0.0f;
+	row->stiffness = springs ? softness.massScale : 0.0f;
+	row->compliance = springs ? softness.impulseScale : 1.0f;
 }
 
 static void b3MakeBall( b3AvbdRow* row, int span, float radius )
@@ -573,8 +673,8 @@ static void b3PushAxisLock( b3RowBuilder* b, b3Quat quatA, b3Quat relQ, b3Vec2* 
 	b3PushAngularRow( b, perpY, b3Hard( b, relQ.v.y ), &store->y )->relaxBias = 0.0f;
 }
 
-static void b3PushLimit( b3RowBuilder* b, b3Vec3 axis, bool linear, float lower, float upper, float value, float* lowerStore,
-						 float* upperStore )
+static void b3PushLimit( b3RowBuilder* b, b3Vec3 axis, bool linear, float lower, float upper, float value,
+						 float* lowerStore, float* upperStore )
 {
 	b3AvbdRow* row;
 	float c = value - lower;
@@ -687,8 +787,12 @@ static int b3BuildJointRows( b3StepContext* context, b3JointSim* base, b3BodySta
 			b3Vec3 axis = b3RotateVector( dqA, joint->jointAxis );
 			b3Vec3 perpY = b3RotateVector( dqA, joint->perpAxisY );
 			b3Vec3 perpZ = b3RotateVector( dqA, joint->perpAxisZ );
-			b3PushLinearRow( b, perpY, b3Hard( b, b3Dot( perpY, d ) ) + b3Dot( perpY, b->curve ), &joint->perpImpulse.x )->relaxBias = 0.0f;
-			b3PushLinearRow( b, perpZ, b3Hard( b, b3Dot( perpZ, d ) ) + b3Dot( perpZ, b->curve ), &joint->perpImpulse.y )->relaxBias = 0.0f;
+			b3PushLinearRow( b, perpY, b3Hard( b, b3Dot( perpY, d ) ) + b3Dot( perpY, b->curve ),
+							 &joint->perpImpulse.x )
+				->relaxBias = 0.0f;
+			b3PushLinearRow( b, perpZ, b3Hard( b, b3Dot( perpZ, d ) ) + b3Dot( perpZ, b->curve ),
+							 &joint->perpImpulse.y )
+				->relaxBias = 0.0f;
 
 			if ( rotates )
 			{
@@ -717,8 +821,8 @@ static int b3BuildJointRows( b3StepContext* context, b3JointSim* base, b3BodySta
 			}
 			if ( joint->enableLimit )
 			{
-				b3PushLimit( b, axis, true, joint->lowerTranslation, joint->upperTranslation, translation, &joint->lowerImpulse,
-							 &joint->upperImpulse );
+				b3PushLimit( b, axis, true, joint->lowerTranslation, joint->upperTranslation, translation,
+							 &joint->lowerImpulse, &joint->upperImpulse );
 			}
 		}
 		break;
@@ -807,15 +911,15 @@ static int b3BuildJointRows( b3StepContext* context, b3JointSim* base, b3BodySta
 										   b3MaxFloat( relQ.v.z * relQ.v.z + relQ.s * relQ.s, FLT_EPSILON ) );
 					b3Vec3 jacobian = b3MulAdd( coneAxis, tanHalf, b3Cross( swingAxis, coneAxis ) );
 					joint->twistJacobian = jacobian;
-					b3PushLimit( b, jacobian, false, joint->lowerTwistAngle, joint->upperTwistAngle, b3GetTwistAngle( relQ ),
-								 &joint->lowerTwistImpulse, &joint->upperTwistImpulse );
+					b3PushLimit( b, jacobian, false, joint->lowerTwistAngle, joint->upperTwistAngle,
+								 b3GetTwistAngle( relQ ), &joint->lowerTwistImpulse, &joint->upperTwistImpulse );
 				}
 				if ( joint->enableConeLimit )
 				{
 					joint->swingAxis = swingAxis;
-					b3AvbdRow* row =
-						b3PushAngularRow( b, b3Neg( swingAxis ), b3LimitBias( b, joint->coneAngle - b3GetSwingAngle( relQ ) ),
-										  &joint->swingImpulse );
+					b3AvbdRow* row = b3PushAngularRow( b, b3Neg( swingAxis ),
+													   b3LimitBias( b, joint->coneAngle - b3GetSwingAngle( relQ ) ),
+													   &joint->swingImpulse );
 					row->lower = 0.0f;
 					row->relaxBias = b3MaxFloat( row->bias, 0.0f );
 				}
@@ -916,7 +1020,8 @@ static int b3BuildJointRows( b3StepContext* context, b3JointSim* base, b3BodySta
 				b3AvbdRow* first = rows + b->count;
 				for ( int i = 0; i < 3; ++i )
 				{
-					b3PushLinearRow( b, b3_worldAxes[i], -( &joint->linearVelocity.x )[i], &joint->linearVelocityImpulse.x + i );
+					b3PushLinearRow( b, b3_worldAxes[i], -( &joint->linearVelocity.x )[i],
+									 &joint->linearVelocityImpulse.x + i );
 				}
 				b3MakeBall( first, 3, h * joint->maxVelocityForce );
 			}
@@ -964,9 +1069,11 @@ static int b3BuildJointRows( b3StepContext* context, b3JointSim* base, b3BodySta
 			b3SetAnchors( b, b3Add( rA, d ), rB );
 
 			b3PushLinearRow( b, matrixA.cy, b3Hard( b, b3Dot( matrixA.cy, d ) ) + b3Dot( matrixA.cy, b->curve ),
-							 &joint->linearImpulse.x )->relaxBias = 0.0f;
+							 &joint->linearImpulse.x )
+				->relaxBias = 0.0f;
 			b3PushLinearRow( b, matrixA.cz, b3Hard( b, b3Dot( matrixA.cz, d ) ) + b3Dot( matrixA.cz, b->curve ),
-							 &joint->linearImpulse.y )->relaxBias = 0.0f;
+							 &joint->linearImpulse.y )
+				->relaxBias = 0.0f;
 
 			float translation = b3Dot( matrixA.cx, d );
 			if ( joint->enableSuspensionSpring )
@@ -1075,22 +1182,18 @@ static int b3BuildJointRows( b3StepContext* context, b3JointSim* base, b3BodySta
 // Contact rows
 //--------------------------------------------------------------------------------------------------
 
-static void b3SetContactRow( b3AvbdRow* row, const b3ContactConstraint* contact, b3Vec3 axis, b3Vec3 angularA, b3Vec3 angularB,
-							 float* store, b3AvbdRowType type, int span )
+static void b3SetContactRow( b3AvbdRow* row, b3Vec3 axis, b3Vec3 angularA, b3Vec3 angularB, float* store,
+							 b3AvbdRowType type, int span )
 {
-	float k = ( contact->invMassA + contact->invMassB ) * b3Dot( axis, axis ) +
-			  b3Dot( angularA, b3MulMV( contact->invIA, angularA ) ) + b3Dot( angularB, b3MulMV( contact->invIB, angularB ) );
-	float mass = k > 0.0f ? 1.0f / k : 0.0f;
 	*row = (b3AvbdRow){
 		.axis = axis,
 		.angularA = angularA,
 		.angularB = angularB,
 		.lambda = *store,
-		.penalty = B3_AVBD_SWEPT_PENALTY * mass,
+		.stiffness = B3_AVBD_SWEPT_PENALTY,
+		.compliance = 1.0f,
 		.step = B3_AVBD_SWEPT_DUAL_RATE,
 		.upper = FLT_MAX,
-		.mass = mass,
-		.impulse = *store,
 		.store = store,
 		.type = (uint8_t)type,
 		.span = (uint8_t)span,
@@ -1100,14 +1203,13 @@ static void b3SetContactRow( b3AvbdRow* row, const b3ContactConstraint* contact,
 // The jacobians are fixed for the whole step, only the separations move
 static int b3BuildContactRows( b3AvbdConstraint* constraint, b3AvbdRow* rows )
 {
-	b3ContactConstraint* contact = constraint->contact;
 	b3ManifoldConstraint* m = constraint->manifold;
 	int count = 0;
 
 	for ( int i = 0; i < m->pointCount; ++i )
 	{
 		b3ManifoldConstraintPoint* cp = m->points + i;
-		b3SetContactRow( rows + count, contact, m->normal, b3Cross( cp->rA, m->normal ), b3Cross( cp->rB, m->normal ),
+		b3SetContactRow( rows + count, m->normal, b3Cross( cp->rA, m->normal ), b3Cross( cp->rB, m->normal ),
 						 &cp->normalImpulse, b3_avbdNormal, 1 );
 		rows[count].leverArm = cp->leverArm;
 		count += 1;
@@ -1115,14 +1217,14 @@ static int b3BuildContactRows( b3AvbdConstraint* constraint, b3AvbdRow* rows )
 
 	if ( constraint->friction > 0.0f )
 	{
-		b3SetContactRow( rows + count, contact, b3Vec3_zero, m->normal, m->normal, &m->twistImpulse, b3_avbdTwist, 1 );
+		b3SetContactRow( rows + count, b3Vec3_zero, m->normal, m->normal, &m->twistImpulse, b3_avbdTwist, 1 );
 		count += 1;
 
-		b3SetContactRow( rows + count, contact, m->tangent1, b3Cross( m->centerA, m->tangent1 ),
+		b3SetContactRow( rows + count, m->tangent1, b3Cross( m->centerA, m->tangent1 ),
 						 b3Cross( m->centerB, m->tangent1 ), &m->frictionImpulse.x, b3_avbdFriction, 2 );
 		rows[count].bias = -m->tangentVelocity1;
 		count += 1;
-		b3SetContactRow( rows + count, contact, m->tangent2, b3Cross( m->centerA, m->tangent2 ),
+		b3SetContactRow( rows + count, m->tangent2, b3Cross( m->centerA, m->tangent2 ),
 						 b3Cross( m->centerB, m->tangent2 ), &m->frictionImpulse.y, b3_avbdFriction, 1 );
 		rows[count].bias = -m->tangentVelocity2;
 		count += 1;
@@ -1137,7 +1239,7 @@ static int b3BuildContactRows( b3AvbdConstraint* constraint, b3AvbdRow* rows )
 	{
 		for ( int i = 0; i < 3; ++i )
 		{
-			b3SetContactRow( rows + count, contact, b3Vec3_zero, b3_worldAxes[i], b3_worldAxes[i], &m->rollingImpulse.x + i,
+			b3SetContactRow( rows + count, b3Vec3_zero, b3_worldAxes[i], b3_worldAxes[i], &m->rollingImpulse.x + i,
 							 b3_avbdRolling, i == 0 ? 3 : 1 );
 			count += 1;
 		}
@@ -1150,7 +1252,7 @@ static int b3BuildContactRows( b3AvbdConstraint* constraint, b3AvbdRow* rows )
 	return count;
 }
 
-static void b3UpdateContactBias( const b3AvbdConstraint* constraint, b3AvbdRow* rows, const b3BodyState* stateA,
+static void b3UpdateContactBias( const b3AvbdConstraint* constraint, b3AvbdWide* wides, const b3BodyState* stateA,
 								 const b3BodyState* stateB, float inv_h, float contactSpeed, bool useBias )
 {
 	const b3ManifoldConstraint* m = constraint->manifold;
@@ -1163,7 +1265,7 @@ static void b3UpdateContactBias( const b3AvbdConstraint* constraint, b3AvbdRow* 
 		b3Vec3 ds = b3Add( dp, b3Sub( b3RotateVector( stateB->deltaRotation, cp->rB ),
 									  b3RotateVector( stateA->deltaRotation, cp->rA ) ) );
 		float s = b3Dot( ds, m->normal ) + cp->baseSeparation;
-		rows[i].bias = s > 0.0f ? s * inv_h : ( useBias ? b3MaxFloat( rate * s, -contactSpeed ) : 0.0f );
+		wides[i >> 2].bias[i & 3] = s > 0.0f ? s * inv_h : ( useBias ? b3MaxFloat( rate * s, -contactSpeed ) : 0.0f );
 	}
 }
 
@@ -1314,8 +1416,10 @@ static b3GroupFactor* b3CreateGroupFactor( const b3AvbdSolver* solver, const b3A
 	int intCount = n + ( n + 1 ) + blockCount + ( n + 1 ) + targetCount + constraintCount + 3 * constraintCount;
 	int headerBytes = b3AvbdAlign( sizeof( b3GroupFactor ) );
 	int intBytes = b3AvbdAlign( intCount * sizeof( int ) );
-	int blockBytes = ( n + blockCount ) * 36 * sizeof( float );
-	char* memory = b3Alloc( headerBytes + intBytes + blockBytes + n * 6 * sizeof( float ) );
+	int updateCount = targetCount <= 2 * n ? targetCount : 0;
+	int blockBytes = ( n + 3 * blockCount + updateCount ) * (int)sizeof( b3Matrix6 );
+	int byteCount = headerBytes + intBytes + blockBytes + 2 * n * 8 * (int)sizeof( float ) + n * (int)sizeof( bool );
+	char* memory = b3Alloc( byteCount );
 	b3GroupFactor* factor = (b3GroupFactor*)memory;
 	int* ints = (int*)( memory + headerBytes );
 	*factor = (b3GroupFactor){ .nodeCount = n, .blockCount = blockCount };
@@ -1332,8 +1436,15 @@ static b3GroupFactor* b3CreateGroupFactor( const b3AvbdSolver* solver, const b3A
 	factor->constraints = ints;
 	ints += constraintCount;
 	factor->slots = ints;
-	factor->blocks = (float( * )[6][6])( memory + headerBytes + intBytes );
-	factor->rhs = (float( * )[6])( memory + headerBytes + intBytes + blockBytes );
+	factor->diagonals = (b3Matrix6*)( memory + headerBytes + intBytes );
+	factor->blocks = factor->diagonals + n;
+	factor->transposes = factor->blocks + blockCount;
+	factor->solved = factor->transposes + blockCount;
+	factor->updates = updateCount > 0 ? factor->solved + blockCount : NULL;
+	factor->inverses = ( float ( * )[8] )( memory + headerBytes + intBytes + blockBytes );
+	factor->rhs = factor->inverses + n;
+	factor->dirty = (bool*)( factor->rhs + n );
+	memset( factor->dirty, true, n * sizeof( bool ) );
 
 	int cursor = 0;
 	for ( int step = 0; step < n; ++step )
@@ -1408,7 +1519,7 @@ static b3GroupFactor* b3CreateGroupFactor( const b3AvbdSolver* solver, const b3A
 	b3Free( columns, n * words * sizeof( uint64_t ) );
 	b3Free( adjacency, n * words * sizeof( uint64_t ) );
 
-	factor->byteCount = headerBytes + intBytes + blockBytes + n * 6 * (int)sizeof( float );
+	factor->byteCount = byteCount;
 	return factor;
 }
 
@@ -1557,10 +1668,160 @@ static void b3StiffenGroupContacts( b3AvbdSolver* solver )
 		b3AvbdRow* rows = solver->rows + constraint->rowStart;
 		for ( int j = 0; j < constraint->rowCount; ++j )
 		{
-			rows[j].penalty = B3_AVBD_CONTACT_PENALTY * rows[j].mass;
+			rows[j].stiffness = B3_AVBD_CONTACT_PENALTY;
 			rows[j].step = B3_AVBD_CONTACT_DUAL_RATE;
 		}
 	}
+}
+
+// Find the constraints whose velocities only change where they are solved
+static void b3FindOwners( b3AvbdSolver* solver )
+{
+	for ( int i = 0; i < solver->groupCount; ++i )
+	{
+		solver->groups[i].isolated = solver->groups[i].factor != NULL;
+	}
+
+	for ( int pass = 0; pass < 2; ++pass )
+	{
+		for ( int i = 0; i < solver->constraintCount; ++i )
+		{
+			b3AvbdConstraint* constraint = solver->constraints + i;
+			const b3AvbdBody* bodyA =
+				b3IsFree( solver, constraint->indexA ) ? solver->bodies + constraint->indexA : NULL;
+			const b3AvbdBody* bodyB =
+				b3IsFree( solver, constraint->indexB ) ? solver->bodies + constraint->indexB : NULL;
+			const b3AvbdBody* body = bodyA != NULL ? bodyA : bodyB;
+			if ( pass == 1 )
+			{
+				constraint->owned =
+					body != NULL && ( body->group == B3_NULL_INDEX ? bodyA == NULL || bodyB == NULL
+																   : solver->groups[body->group].isolated );
+			}
+			else if ( bodyA != NULL && bodyB != NULL &&
+					  ( bodyA->group != bodyB->group || bodyA->group == B3_NULL_INDEX ) )
+			{
+				if ( bodyA->group != B3_NULL_INDEX )
+				{
+					solver->groups[bodyA->group].isolated = false;
+				}
+				if ( bodyB->group != B3_NULL_INDEX )
+				{
+					solver->groups[bodyB->group].isolated = false;
+				}
+			}
+		}
+	}
+}
+
+static void b3PackLimits( b3AvbdConstraint* constraint, const b3AvbdRow* rows, b3AvbdWide* wides )
+{
+	constraint->normalMask = 0;
+	constraint->ballMask = 0;
+	constraint->limited = false;
+	int free = 0;
+	for ( int i = 0; i < constraint->rowCount; ++i )
+	{
+		// Rows inside a span are limited by the first one
+		const b3AvbdRow* row = rows + i;
+		b3AvbdWide* w = wides + ( i >> 2 );
+		bool alone = i >= free && ( row->type == b3_avbdBox || row->type == b3_avbdNormal );
+		w->lower[i & 3] = alone ? row->lower : -FLT_MAX;
+		w->upper[i & 3] = alone ? row->upper : FLT_MAX;
+		w->reach[i & 3] = row->type == b3_avbdBall ? row->upper : row->leverArm;
+		w->type[i & 3] = row->type;
+		w->span[i & 3] = row->span;
+		if ( i < free )
+		{
+			continue;
+		}
+		free = i + row->span;
+		constraint->normalMask |= row->type == b3_avbdNormal ? 1u << i : 0;
+		constraint->ballMask |= alone ? 0 : 1u << i;
+		constraint->limited = constraint->limited || alone == false || row->lower != -FLT_MAX || row->upper != FLT_MAX;
+	}
+}
+
+// b3MulMV and b3Dot for four vectors at once
+B3_FORCE_INLINE b3FloatW4 b3GetAngularMassW4( const b3Matrix3* m, b3FloatW4 x, b3FloatW4 y, b3FloatW4 z )
+{
+	b3FloatW4 sums[3];
+	const float* columns[3] = { &m->cx.x, &m->cy.x, &m->cz.x };
+	for ( int i = 0; i < 3; ++i )
+	{
+		sums[i] =
+			b3AddW4( b3AddW4( b3MulW4( b3SplatW4( columns[0][i] ), x ), b3MulW4( b3SplatW4( columns[1][i] ), y ) ),
+					 b3MulW4( b3SplatW4( columns[2][i] ), z ) );
+	}
+	return b3AddW4( b3AddW4( b3MulW4( x, sums[0] ), b3MulW4( y, sums[1] ) ), b3MulW4( z, sums[2] ) );
+}
+
+static void b3PackRows( b3AvbdSolver* solver, b3AvbdConstraint* constraint )
+{
+	b3AvbdRow* rows = solver->rows + constraint->rowStart;
+	b3AvbdWide* wides = solver->wides + constraint->wideStart;
+	int rowCount = constraint->rowCount;
+	constraint->fresh = false;
+
+	const b3JointSim* joint = constraint->joint;
+	const b3ContactConstraint* contact = constraint->contact;
+	const b3Matrix3* invIA = joint != NULL ? &joint->invIA : &contact->invIA;
+	const b3Matrix3* invIB = joint != NULL ? &joint->invIB : &contact->invIB;
+	b3FloatW4 invMass =
+		b3SplatW4( joint != NULL ? joint->invMassA + joint->invMassB : contact->invMassA + contact->invMassB );
+
+	static const b3AvbdRow empty = { .compliance = 1.0f };
+	for ( int i = 0; i < rowCount; i += 4 )
+	{
+		b3AvbdWide* w = wides + ( i >> 2 );
+		const b3AvbdRow* r[4];
+		float stiffness[4], compliance[4];
+		for ( int j = 0; j < 4; ++j )
+		{
+			r[j] = i + j < rowCount ? rows + i + j : &empty;
+			stiffness[j] = r[j]->stiffness;
+			compliance[j] = r[j]->compliance;
+			w->step[j] = r[j]->soft ? 0.0f : r[j]->step;
+			w->lower[j] = -FLT_MAX;
+			w->upper[j] = FLT_MAX;
+			w->reach[j] = 0.0f;
+			w->impulse[j] = r[j]->store != NULL ? *r[j]->store : 0.0f;
+		}
+
+		b3FloatW4 c0, c1, c2, c3;
+		b3FloatW4 one = b3SplatW4( 1.0f );
+		b3FloatW4 zero = b3ZeroW4();
+		b3TransposeW4( b3LoadW4( &r[0]->axis.x ), b3LoadW4( &r[1]->axis.x ), b3LoadW4( &r[2]->axis.x ),
+					   b3LoadW4( &r[3]->axis.x ), &c0, &c1, &c2, &c3 );
+		b3StoreW4( w->axisX, c0 );
+		b3StoreW4( w->axisY, c1 );
+		b3StoreW4( w->axisZ, c2 );
+		b3StoreW4( w->bias, c3 );
+		b3FloatW4 k = b3MulW4( invMass, b3AddW4( b3AddW4( b3MulW4( c0, c0 ), b3MulW4( c1, c1 ) ), b3MulW4( c2, c2 ) ) );
+		b3TransposeW4( b3LoadW4( &r[0]->angularA.x ), b3LoadW4( &r[1]->angularA.x ), b3LoadW4( &r[2]->angularA.x ),
+					   b3LoadW4( &r[3]->angularA.x ), &c0, &c1, &c2, &c3 );
+		b3StoreW4( w->angularAX, c0 );
+		b3StoreW4( w->angularAY, c1 );
+		b3StoreW4( w->angularAZ, c2 );
+		b3StoreW4( w->relaxBias, c3 );
+		k = b3AddW4( k, b3GetAngularMassW4( invIA, c0, c1, c2 ) );
+		b3TransposeW4( b3LoadW4( &r[0]->angularB.x ), b3LoadW4( &r[1]->angularB.x ), b3LoadW4( &r[2]->angularB.x ),
+					   b3LoadW4( &r[3]->angularB.x ), &c0, &c1, &c2, &c3 );
+		b3StoreW4( w->angularBX, c0 );
+		b3StoreW4( w->angularBY, c1 );
+		b3StoreW4( w->angularBZ, c2 );
+		b3StoreW4( w->lambda, c3 );
+		k = b3AddW4( k, b3GetAngularMassW4( invIB, c0, c1, c2 ) );
+
+		b3FloatW4 hasMass = b3GreaterThanW4( k, zero );
+		b3FloatW4 mass = b3BlendW4( zero, b3DivW4( one, b3BlendW4( one, k, hasMass ) ), hasMass );
+		b3StoreW4( w->mass, mass );
+		b3StoreW4( w->penalty, b3DivW4( b3MulW4( mass, b3LoadW4( stiffness ) ), b3LoadW4( compliance ) ) );
+	}
+	b3PackLimits( constraint, rows, wides );
+
+	constraint->rotates[0] = constraint->indexA != B3_NULL_INDEX && solver->bodies[constraint->indexA].rotates;
+	constraint->rotates[1] = constraint->indexB != B3_NULL_INDEX && solver->bodies[constraint->indexB].rotates;
 }
 
 void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
@@ -1582,6 +1843,7 @@ void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 	}
 
 	int rowCount = 0;
+	int wideCount = 0;
 	int constraintCount = 0;
 
 	for ( int i = 0; i < solver->jointCount; ++i )
@@ -1589,9 +1851,8 @@ void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 		b3JointSim* joint = solver->joints[i];
 		b3PrepareJoint( joint, context );
 		b3AvbdConstraint* constraint = solver->constraints + constraintCount++;
-		*constraint = (b3AvbdConstraint){ .joint = joint, .rowStart = rowCount };
+		*constraint = (b3AvbdConstraint){ .joint = joint };
 		b3GetJointBodies( joint, &constraint->indexA, &constraint->indexB );
-		rowCount += B3_AVBD_MAX_JOINT_ROWS;
 	}
 
 	for ( int i = 0; i < solver->guestCount; ++i )
@@ -1609,6 +1870,7 @@ void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 				.indexA = contact->indexA,
 				.indexB = contact->indexB,
 				.rowStart = rowCount,
+				.wideStart = wideCount,
 				.friction = contact->friction,
 				.rollingResistance = contact->rollingResistance,
 				.contact = contact,
@@ -1625,9 +1887,12 @@ void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 				}
 			}
 			rowCount += constraint->rowCount;
+			wideCount += B3_AVBD_WIDE_COUNT( constraint->rowCount );
 		}
 	}
 	solver->constraintCount = constraintCount;
+	solver->jointRowStart = rowCount;
+	solver->jointWideStart = wideCount;
 
 	// Which constraints touch each body
 	for ( int pass = 0; pass < 2; ++pass )
@@ -1667,83 +1932,102 @@ void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 	}
 
 	b3BuildGroups( solver );
+	b3FindOwners( solver );
 	b3StiffenGroupContacts( solver );
+
+	for ( int i = solver->jointCount; i < constraintCount; ++i )
+	{
+		b3PackRows( solver, solver->constraints + i );
+	}
 }
 
-// Impulse of every row at the current velocities. The stiffness is the penalty, or zero where a clamp has cut the
-// row off from the velocity.
-// Friction is limited by the load at these velocities, or by the load carried in the constraint.
-static uint32_t b3EvaluateRows( const b3AvbdConstraint* constraint, const b3AvbdRow* rows, const b3BodyState* stateA,
-								const b3BodyState* stateB, bool carriedLoad, float* impulses, float* stiffness )
+// dot( j, v ) for four rows, given three arrays of four in a row
+B3_FORCE_INLINE b3FloatW4 b3DotRowsW4( const float* j, b3FloatW4 x, b3FloatW4 y, b3FloatW4 z )
 {
-	uint32_t clampMask = 0;
-	b3Vec3 v = b3Sub( stateB->linearVelocity, stateA->linearVelocity );
-	b3Vec3 wA = stateA->angularVelocity;
-	b3Vec3 wB = stateB->angularVelocity;
+	return b3AddW4( b3AddW4( b3MulW4( b3LoadW4( j ), x ), b3MulW4( b3LoadW4( j + 4 ), y ) ),
+					b3MulW4( b3LoadW4( j + 8 ), z ) );
+}
 
-	float normalSum = 0.0f;
-	float twistSum = 0.0f;
-
-	int count = constraint->rowCount;
-	for ( int i = 0; i < count; )
+static void b3ComputeResiduals( b3AvbdConstraint* constraint, b3AvbdWide* wides, const b3BodyState* stateA,
+								const b3BodyState* stateB )
+{
+	if ( constraint->fresh )
 	{
-		const b3AvbdRow* row = rows + i;
-		int span = row->span;
-		float lengthSquared = 0.0f;
-		for ( int j = 0; j < span; ++j )
+		return;
+	}
+
+	b3Vec3 v = b3Sub( stateB->linearVelocity, stateA->linearVelocity );
+	b3FloatW4 vx = b3SplatW4( v.x );
+	b3FloatW4 vy = b3SplatW4( v.y );
+	b3FloatW4 vz = b3SplatW4( v.z );
+	b3FloatW4 ax = b3SplatW4( stateA->angularVelocity.x );
+	b3FloatW4 ay = b3SplatW4( stateA->angularVelocity.y );
+	b3FloatW4 az = b3SplatW4( stateA->angularVelocity.z );
+	b3FloatW4 bx = b3SplatW4( stateB->angularVelocity.x );
+	b3FloatW4 by = b3SplatW4( stateB->angularVelocity.y );
+	b3FloatW4 bz = b3SplatW4( stateB->angularVelocity.z );
+
+	int wideCount = B3_AVBD_WIDE_COUNT( constraint->rowCount );
+	for ( int i = 0; i < wideCount; ++i )
+	{
+		b3AvbdWide* w = wides + i;
+		b3FloatW4 residual = b3AddW4( b3DotRowsW4( w->axisX, vx, vy, vz ), b3DotRowsW4( w->angularBX, bx, by, bz ) );
+		residual = b3SubW4( residual, b3DotRowsW4( w->angularAX, ax, ay, az ) );
+		b3StoreW4( w->residual, b3AddW4( residual, b3LoadW4( w->bias ) ) );
+	}
+}
+
+// Cut spans of rows down to the length they may have
+static uint32_t b3LimitBalls( const b3AvbdConstraint* constraint, const b3AvbdWide* wides, bool carriedLoad,
+							  float* impulses, float* stiffness )
+{
+	float normalLoad = constraint->normalLoad;
+	float twistLoad = constraint->twistLoad;
+	if ( carriedLoad == false )
+	{
+		normalLoad = 0.0f;
+		twistLoad = 0.0f;
+		for ( uint32_t mask = constraint->normalMask; mask != 0; mask &= mask - 1 )
 		{
-			const b3AvbdRow* r = row + j;
-			float residual = b3Dot( r->axis, v ) + b3Dot( r->angularB, wB ) - b3Dot( r->angularA, wA ) + r->bias;
-			float impulse = r->lambda - r->penalty * residual;
-			impulses[i + j] = impulse;
-			stiffness[i + j] = r->penalty;
-			lengthSquared += impulse * impulse;
+			int i = (int)b3CTZ32( mask );
+			normalLoad += impulses[i];
+			twistLoad += wides[i >> 2].reach[i & 3] * impulses[i];
 		}
+	}
 
+	uint32_t clampMask = 0;
+	for ( uint32_t mask = constraint->ballMask; mask != 0; mask &= mask - 1 )
+	{
+		int i = (int)b3CTZ32( mask );
+		const b3AvbdWide* w = wides + ( i >> 2 );
 		float radius = 0.0f;
-		switch ( row->type )
+		switch ( w->type[i & 3] )
 		{
-			case b3_avbdBox:
-			{
-				float p = b3ClampFloat( impulses[i], row->lower, row->upper );
-				if ( p != impulses[i] )
-				{
-					// Secant stiffness. Cutting it to zero makes a motor at its limit flip from side to side.
-					stiffness[i] *=  b3AbsFloat( p / impulses[i] );
-					impulses[i] = p;
-					clampMask |= 1u << i;
-				}
-				i += 1;
-				continue;
-			}
-
-			case b3_avbdNormal:
-				if ( impulses[i] < 0.0f )
-				{
-					impulses[i] = 0.0f;
-					stiffness[i] = 0.0f;
-					clampMask |= 1u << i;
-				}
-				normalSum += impulses[i];
-				twistSum += row->leverArm * impulses[i];
-				i += 1;
-				continue;
-
 			case b3_avbdBall:
-				radius = row->upper;
+				radius = w->reach[i & 3];
 				break;
 
 			case b3_avbdTwist:
-				radius = constraint->friction * ( carriedLoad ? constraint->twistLoad : twistSum );
+				radius = constraint->friction * twistLoad;
 				break;
 
 			case b3_avbdFriction:
-				radius = constraint->friction * ( carriedLoad ? constraint->normalLoad : normalSum );
+				radius = constraint->friction * normalLoad;
 				break;
 
 			case b3_avbdRolling:
-				radius = constraint->rollingResistance * ( carriedLoad ? constraint->normalLoad : normalSum );
+				radius = constraint->rollingResistance * normalLoad;
 				break;
+
+			default:
+				B3_ASSERT( false );
+		}
+
+		int span = w->span[i & 3];
+		float lengthSquared = 0.0f;
+		for ( int j = 0; j < span; ++j )
+		{
+			lengthSquared += impulses[i + j] * impulses[i + j];
 		}
 
 		if ( lengthSquared > radius * radius )
@@ -1757,24 +2041,56 @@ static uint32_t b3EvaluateRows( const b3AvbdConstraint* constraint, const b3Avbd
 				stiffness[i + j] *= ratio;
 			}
 		}
-		i += span;
 	}
 
 	return clampMask;
 }
 
-static float b3GetResidual( const b3AvbdRow* row, const b3BodyState* stateA, const b3BodyState* stateB )
+// Impulse of every row at the velocities the residuals are for. The stiffness is the penalty, or less where a clamp has
+// cut the row off from the velocity.
+// Friction is limited by the load at these velocities, or by the load carried in the constraint.
+B3_FORCE_INLINE uint32_t b3EvaluateRows( const b3AvbdConstraint* constraint, const b3AvbdWide* wides, bool carriedLoad,
+										 float* impulses, float* stiffness )
 {
-	return b3Dot( row->axis, b3Sub( stateB->linearVelocity, stateA->linearVelocity ) ) +
-		   b3Dot( row->angularB, stateB->angularVelocity ) - b3Dot( row->angularA, stateA->angularVelocity ) + row->bias;
+	uint32_t clampMask = 0;
+	for ( int i = 0; i < constraint->rowCount; i += 4 )
+	{
+		const b3AvbdWide* w = wides + ( i >> 2 );
+		b3FloatW4 penalty = b3LoadW4( w->penalty );
+		b3FloatW4 impulse = b3SubW4( b3LoadW4( w->lambda ), b3MulW4( penalty, b3LoadW4( w->residual ) ) );
+		if ( constraint->limited )
+		{
+			b3FloatW4 lower = b3LoadW4( w->lower );
+			b3FloatW4 upper = b3LoadW4( w->upper );
+			b3FloatW4 outside = b3OrW4( b3LessThanW4( impulse, lower ), b3GreaterThanW4( impulse, upper ) );
+			int mask = b3MoveMaskW4( outside );
+			if ( mask != 0 )
+			{
+				// Secant stiffness. Cutting it to zero makes a motor at its limit flip from side to side. A contact
+				// that lets go is cut to zero by the same rule.
+				b3FloatW4 p = b3BlendW4( impulse, b3MinW4( b3MaxW4( impulse, lower ), upper ), outside );
+				b3FloatW4 ratio = b3AbsW4( b3DivW4( p, b3BlendW4( b3SplatW4( 1.0f ), impulse, outside ) ) );
+				penalty = b3BlendW4( penalty, b3MulW4( penalty, ratio ), outside );
+				impulse = p;
+				clampMask |= (uint32_t)mask << i;
+			}
+		}
+		b3StoreW4( impulses + i, impulse );
+		b3StoreW4( stiffness + i, penalty );
+	}
+	if ( constraint->ballMask != 0 )
+	{
+		clampMask |= b3LimitBalls( constraint, wides, carriedLoad, impulses, stiffness );
+	}
+	return clampMask;
 }
 
 // Friction at an edge can lift the edge it loads. Taking the load from the latest velocities then flips between full
-// friction and no contact and never settles, so the load is corrected part of the way, at a rate found by the secant rule.
-static void b3CorrectLoad( b3AvbdConstraint* constraint, const b3AvbdRow* rows, const b3BodyState* stateA,
-						   const b3BodyState* stateB, int step )
+// friction and no contact and never settles, so the load is corrected part of the way, at a rate found by the secant
+// rule.
+static void b3CorrectLoad( b3AvbdConstraint* constraint, const b3AvbdWide* wides, int step )
 {
-	if ( constraint->manifold == NULL && constraint->contact == NULL )
+	if ( constraint->manifold == NULL )
 	{
 		return;
 	}
@@ -1789,14 +2105,13 @@ static void b3CorrectLoad( b3AvbdConstraint* constraint, const b3AvbdRow* rows, 
 
 	float normalSum = 0.0f;
 	float twistSum = 0.0f;
-	for ( int i = 0; i < constraint->rowCount; ++i )
+	for ( uint32_t mask = constraint->normalMask; mask != 0; mask &= mask - 1 )
 	{
-		if ( rows[i].type == b3_avbdNormal )
-		{
-			float impulse = b3MaxFloat( 0.0f, rows[i].lambda - rows[i].penalty * b3GetResidual( rows + i, stateA, stateB ) );
-			normalSum += impulse;
-			twistSum += rows[i].leverArm * impulse;
-		}
+		int i = (int)b3CTZ32( mask );
+		const b3AvbdWide* w = wides + ( i >> 2 );
+		float impulse = b3MaxFloat( 0.0f, w->lambda[i & 3] - w->penalty[i & 3] * w->residual[i & 3] );
+		normalSum += impulse;
+		twistSum += w->reach[i & 3] * impulse;
 	}
 
 	float miss = normalSum - constraint->normalLoad;
@@ -1810,30 +2125,55 @@ static void b3CorrectLoad( b3AvbdConstraint* constraint, const b3AvbdRow* rows, 
 	constraint->twistLoad += constraint->loadRate * ( twistSum - constraint->twistLoad );
 }
 
-static void b3RecordStep( b3AvbdConstraint* constraint, b3AvbdRow* rows, const b3BodyState* stateA, const b3BodyState* stateB,
-						  uint32_t clampMask, const float* impulses, const float* stiffness )
+static void b3RecordStep( b3AvbdConstraint* constraint, b3AvbdWide* wides, uint32_t clampMask, const float* impulses,
+						  const float* stiffness )
 {
 	constraint->clamped = clampMask != 0;
-	for ( int i = 0; i < constraint->rowCount; ++i )
+	for ( int i = 0; i < constraint->rowCount; i += 4 )
 	{
-		rows[i].stepResidual = b3GetResidual( rows + i, stateA, stateB );
-		rows[i].stepImpulse = impulses[i];
-		rows[i].stepStiffness = stiffness[i];
+		b3AvbdWide* w = wides + ( i >> 2 );
+		b3StoreW4( w->stepResidual, b3LoadW4( w->residual ) );
+		b3StoreW4( w->stepImpulse, b3LoadW4( impulses + i ) );
+		b3StoreW4( w->stepStiffness, b3LoadW4( stiffness + i ) );
 	}
 }
 
-// Limits make the problem nonlinear. Compare the impulses the latest step acted with to the ones allowed at the velocity
-// it arrived at. If they differ the step applied a force that does not exist and needs another.
+B3_FORCE_INLINE void b3StoreImpulses( const b3AvbdConstraint* constraint, b3AvbdWide* wides, const float* impulses )
+{
+	for ( int i = 0; i < constraint->rowCount; i += 4 )
+	{
+		b3StoreW4( wides[i >> 2].impulse, b3LoadW4( impulses + i ) );
+	}
+}
+
+B3_FORCE_INLINE bool b3SameW4( const float* a, const float* b )
+{
+	return b3MoveMaskW4( b3EqualsW4( b3LoadW4( a ), b3LoadW4( b ) ) ) == 0xF;
+}
+
+// Limits make the problem nonlinear. Compare the impulses the latest step acted with to the ones allowed at the
+// velocity it arrived at. If they differ the step applied a force that does not exist and needs another.
 static bool b3IsSettled( const b3AvbdSolver* solver, const b3BodyState* states, int constraintIndex )
 {
-	b3BodyState dummyState = b3_identityBodyState;
-	const b3AvbdConstraint* constraint = solver->constraints + constraintIndex;
-	const b3AvbdRow* rows = solver->rows + constraint->rowStart;
-	const b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
-	const b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
+	b3AvbdConstraint* constraint = solver->constraints + constraintIndex;
+	if ( constraint->limited == false && constraint->clamped == false )
+	{
+		return true;
+	}
+
+	b3AvbdWide* wides = solver->wides + constraint->wideStart;
+	const b3BodyState* stateA =
+		constraint->indexA == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexA;
+	const b3BodyState* stateB =
+		constraint->indexB == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexB;
+	b3ComputeResiduals( constraint, wides, stateA, stateB );
+	constraint->fresh = constraint->owned;
+
 	float impulses[B3_AVBD_MAX_JOINT_ROWS];
 	float stiffness[B3_AVBD_MAX_JOINT_ROWS];
-	uint32_t clampMask = b3EvaluateRows( constraint, rows, stateA, stateB, false, impulses, stiffness );
+	uint32_t clampMask = b3EvaluateRows( constraint, wides, false, impulses, stiffness );
+	b3StoreImpulses( constraint, wides, impulses );
+	constraint->evaluated = constraint->owned;
 	if ( clampMask == 0 && constraint->clamped == false )
 	{
 		return true;
@@ -1843,92 +2183,410 @@ static bool b3IsSettled( const b3AvbdSolver* solver, const b3BodyState* states, 
 	float total = 0.0f;
 	for ( int i = 0; i < constraint->rowCount; ++i )
 	{
-		float change = b3GetResidual( rows + i, stateA, stateB ) - rows[i].stepResidual;
-		float applied = rows[i].stepImpulse - rows[i].stepStiffness * change;
+		const b3AvbdWide* w = wides + ( i >> 2 );
+		int lane = i & 3;
+		float change = w->residual[lane] - w->stepResidual[lane];
+		float applied = w->stepImpulse[lane] - w->stepStiffness[lane] * change;
 		error += b3AbsFloat( impulses[i] - applied );
 		total += b3AbsFloat( impulses[i] );
 	}
 	return error <= B3_AVBD_LIMIT_TOLERANCE * total + FLT_EPSILON;
 }
 
-// Factor a symmetric positive definite matrix in place as LDL^T, lower triangle given. The diagonal is left inverted.
-static void b3FactorSymmetric( float a[6][6], int n )
+// Factor a symmetric positive definite matrix in place as LDL^T. Row j of the block holds column j of the lower
+// triangle.
+B3_FORCE_INLINE void b3FactorBlock( b3Matrix6 a, float* inverses, int n )
 {
 	float d[6];
 	for ( int j = 0; j < n; ++j )
 	{
-		float work[6];
-		float pivot = a[j][j];
+		b3FloatW4 linear = b3LoadW4( a[j] );
+		b3FloatW4 angular = b3LoadW4( a[j] + 4 );
 		for ( int k = 0; k < j; ++k )
 		{
-			work[k] = a[j][k] * d[k];
-			pivot -= a[j][k] * work[k];
+			b3FloatW4 work = b3SplatW4( a[k][B3_LANE( j )] * d[k] );
+			linear = b3SubW4( linear, b3MulW4( b3LoadW4( a[k] ), work ) );
+			angular = b3SubW4( angular, b3MulW4( b3LoadW4( a[k] + 4 ), work ) );
 		}
-		d[j] = pivot;
+
+		float column[8];
+		b3StoreW4( column, linear );
+		b3StoreW4( column + 4, angular );
+		float pivot = column[B3_LANE( j )];
 		float inverse = pivot > 0.0f ? 1.0f / pivot : 0.0f;
-		a[j][j] = inverse;
-		for ( int i = j + 1; i < n; ++i )
-		{
-			float s = a[i][j];
-			for ( int k = 0; k < j; ++k )
-			{
-				s -= a[i][k] * work[k];
-			}
-			a[i][j] = s * inverse;
-		}
+		d[j] = pivot;
+		inverses[j] = inverse;
+		b3StoreW4( a[j], b3MulW4( linear, b3SplatW4( inverse ) ) );
+		b3StoreW4( a[j] + 4, b3MulW4( angular, b3SplatW4( inverse ) ) );
 	}
 }
 
-static void b3SolveFactored( float a[6][6], float* b, int n )
+B3_FORCE_INLINE void b3SolveFactored( const b3Matrix6 a, const float* inverses, float* b, int n )
 {
-	for ( int i = 1; i < n; ++i )
+	float x[6];
+	for ( int i = 0; i < n; ++i )
 	{
-		float s = b[i];
+		float s = b[B3_LANE( i )];
 		for ( int k = 0; k < i; ++k )
 		{
-			s -= a[i][k] * b[k];
+			s -= a[k][B3_LANE( i )] * x[k];
 		}
-		b[i] = s;
+		x[i] = s;
 	}
 	for ( int i = n - 1; i >= 0; --i )
 	{
-		float s = b[i] * a[i][i];
+		float s = x[i] * inverses[i];
 		for ( int k = i + 1; k < n; ++k )
 		{
-			s -= a[k][i] * b[k];
+			s -= a[i][B3_LANE( k )] * x[k];
 		}
-		b[i] = s;
+		x[i] = s;
+	}
+	for ( int i = 0; i < n; ++i )
+	{
+		b[B3_LANE( i )] = x[i];
 	}
 }
 
-static void b3SolveSymmetric( float a[6][6], float* b, int n )
+// Solve for the rows of an off diagonal block, given by column
+static void b3SolveFactoredBlock( const b3Matrix6 a, const float* inverses, const b3Matrix6 b, b3Matrix6 out )
 {
-	b3FactorSymmetric( a, n );
-	b3SolveFactored( a, b, n );
-}
-
-static inline void b3AddRow( float a[6][6], float* g, int n, b3Vec3 linear, b3Vec3 angular, float p, float k )
-{
-	const float J[6] = { linear.x, linear.y, linear.z, angular.x, angular.y, angular.z };
-	for ( int r = 0; r < n; ++r )
+	for ( int part = 0; part < 8; part += 4 )
 	{
-		g[r] += p * J[r];
-	}
-	if ( k == 0.0f )
-	{
-		return;
-	}
-	for ( int r = 0; r < n; ++r )
-	{
-		float kJ = k * J[r];
-		for ( int c = 0; c <= r; ++c )
+		b3FloatW4 x[6];
+		for ( int i = 0; i < 6; ++i )
 		{
-			a[r][c] += kJ * J[c];
+			b3FloatW4 s = b3LoadW4( b[i] + part );
+			for ( int k = 0; k < i; ++k )
+			{
+				s = b3SubW4( s, b3MulW4( b3SplatW4( a[k][B3_LANE( i )] ), x[k] ) );
+			}
+			x[i] = s;
 		}
+		for ( int i = 5; i >= 0; --i )
+		{
+			b3FloatW4 s = b3MulW4( x[i], b3SplatW4( inverses[i] ) );
+			for ( int k = i + 1; k < 6; ++k )
+			{
+				s = b3SubW4( s, b3MulW4( b3SplatW4( a[i][B3_LANE( k )] ), x[k] ) );
+			}
+			x[i] = s;
+			b3StoreW4( out[i] + part, s );
+		}
+	}
+}
+
+static void b3TransposeBlock( const b3Matrix6 a, b3Matrix6 out )
+{
+	b3FloatW4 zero = b3ZeroW4();
+	for ( int row = 0; row < 2; ++row )
+	{
+		for ( int column = 0; column < 2; ++column )
+		{
+			b3FloatW4 c0, c1, c2, c3;
+			const float ( *r )[8] = a + 3 * row;
+			b3TransposeW4( b3LoadW4( r[0] + 4 * column ), b3LoadW4( r[1] + 4 * column ), b3LoadW4( r[2] + 4 * column ),
+						   zero, &c0, &c1, &c2, &c3 );
+			float ( *o )[8] = out + 3 * column;
+			b3StoreW4( o[0] + 4 * row, c0 );
+			b3StoreW4( o[1] + 4 * row, c1 );
+			b3StoreW4( o[2] + 4 * row, c2 );
+		}
+	}
+}
+
+// One side of four rows
+typedef struct b3SideRows
+{
+	b3FloatW4 linear[4];
+	b3FloatW4 angular[4];
+} b3SideRows;
+
+B3_FORCE_INLINE b3SideRows b3GetSideRows( const b3AvbdConstraint* constraint, const b3AvbdWide* w, int side )
+{
+	b3SideRows rows;
+	b3FloatW4 zero = b3ZeroW4();
+	b3TransposeW4( b3LoadW4( w->axisX ), b3LoadW4( w->axisY ), b3LoadW4( w->axisZ ), zero, rows.linear + 0,
+				   rows.linear + 1, rows.linear + 2, rows.linear + 3 );
+	if ( constraint->rotates[side] )
+	{
+		const float* x = side == 0 ? w->angularAX : w->angularBX;
+		b3TransposeW4( b3LoadW4( x ), b3LoadW4( x + 4 ), b3LoadW4( x + 8 ), zero, rows.angular + 0, rows.angular + 1,
+					   rows.angular + 2, rows.angular + 3 );
+	}
+	else
+	{
+		rows.angular[0] = rows.angular[1] = rows.angular[2] = rows.angular[3] = zero;
+	}
+	return rows;
+}
+
+// Impulses on one side of a constraint
+B3_FORCE_INLINE void b3AddImpulses( float* g, const b3AvbdConstraint* constraint, const b3AvbdWide* wides, int side,
+									const float* impulses )
+{
+	b3FloatW4 linear = b3LoadW4( g );
+	b3FloatW4 angular = b3LoadW4( g + 4 );
+	for ( int i = 0; i < constraint->rowCount; i += 4 )
+	{
+		b3SideRows rows = b3GetSideRows( constraint, wides + ( i >> 2 ), side );
+		int count = b3MinInt( 4, constraint->rowCount - i );
+		for ( int j = 0; j < count; ++j )
+		{
+			b3FloatW4 p = b3SplatW4( side == 0 ? -impulses[i + j] : impulses[i + j] );
+			linear = b3AddW4( linear, b3MulW4( p, rows.linear[j] ) );
+			angular = b3AddW4( angular, b3MulW4( p, rows.angular[j] ) );
+		}
+	}
+	b3StoreW4( g, linear );
+	b3StoreW4( g + 4, angular );
+}
+
+// The columns of k * J * J^T, lower triangle
+B3_FORCE_INLINE void b3AddRow( b3FloatW4* a, b3FloatW4 linear, b3FloatW4 angular, const float* j, const float* w,
+							   float k )
+{
+	b3FloatW4 scale = b3SplatW4( k );
+	linear = b3MulW4( scale, linear );
+	angular = b3MulW4( scale, angular );
+	for ( int c = 0; c < 3; ++c )
+	{
+		// Angular rows have no linear part, and the rows of a point constraint lie along the world axes
+		if ( j[c] != 0.0f )
+		{
+			b3FloatW4 s = b3SplatW4( j[c] );
+			a[c] = b3AddW4( a[c], b3MulW4( linear, s ) );
+			a[3 + c] = b3AddW4( a[3 + c], b3MulW4( angular, s ) );
+		}
+		a[6 + c] = b3AddW4( a[6 + c], b3MulW4( angular, b3SplatW4( w[c] ) ) );
+	}
+}
+
+B3_FORCE_INLINE void b3LoadBlock( b3FloatW4* columns, const b3Matrix6 a )
+{
+	for ( int c = 0; c < 3; ++c )
+	{
+		columns[c] = b3LoadW4( a[c] );
+		columns[3 + c] = b3LoadW4( a[c] + 4 );
+		columns[6 + c] = b3LoadW4( a[3 + c] + 4 );
+	}
+}
+
+B3_FORCE_INLINE void b3StoreBlock( b3Matrix6 a, const b3FloatW4* columns )
+{
+	for ( int c = 0; c < 3; ++c )
+	{
+		b3StoreW4( a[c], columns[c] );
+		b3StoreW4( a[c] + 4, columns[3 + c] );
+		b3StoreW4( a[3 + c] + 4, columns[6 + c] );
+	}
+}
+
+typedef enum b3KeptStiffness
+{
+	b3_keptSideA,
+	b3_keptSideB,
+	b3_keptStep,
+} b3KeptStiffness;
+
+B3_FORCE_INLINE const float* b3GetKeptStiffness( const b3AvbdWide* w, b3KeptStiffness kept )
+{
+	return kept == b3_keptStep ? w->stepStiffness : w->sideStiffness[kept];
+}
+
+// Stiffness on one side of a constraint
+static void b3AddStiffness( b3Matrix6 a, const b3AvbdConstraint* constraint, const b3AvbdWide* wides, int side,
+							b3KeptStiffness kept )
+{
+	b3FloatW4 columns[9];
+	b3LoadBlock( columns, a );
+	for ( int i = 0; i < constraint->rowCount; i += 4 )
+	{
+		const b3AvbdWide* w = wides + ( i >> 2 );
+		const float* stiffness = b3GetKeptStiffness( w, kept );
+		const float* x = side == 0 ? w->angularAX : w->angularBX;
+		bool rotates = constraint->rotates[side];
+		b3SideRows rows = b3GetSideRows( constraint, w, side );
+		int count = b3MinInt( 4, constraint->rowCount - i );
+		for ( int j = 0; j < count; ++j )
+		{
+			if ( stiffness[j] != 0.0f )
+			{
+				const float l[3] = { w->axisX[j], w->axisY[j], w->axisZ[j] };
+				const float r[3] = { rotates ? x[j] : 0.0f, rotates ? x[4 + j] : 0.0f, rotates ? x[8 + j] : 0.0f };
+				b3AddRow( columns, rows.linear[j], rows.angular[j], l, r, stiffness[j] );
+			}
+		}
+	}
+	b3StoreBlock( a, columns );
+}
+
+// The part of the matrix and the right side that comes from the body itself
+static void b3StartBlock( b3Matrix6 a, const b3AvbdBody* body )
+{
+	memset( a, 0, sizeof( b3Matrix6 ) );
+	a[0][0] = a[1][1] = a[2][2] = body->mass;
+	if ( body->rotates )
+	{
+		a[3][4] = body->inertia.cx.x;
+		a[3][5] = body->inertia.cx.y;
+		a[3][6] = body->inertia.cx.z;
+		a[4][5] = body->inertia.cy.y;
+		a[4][6] = body->inertia.cy.z;
+		a[5][6] = body->inertia.cz.z;
+	}
+	else
+	{
+		a[3][4] = a[4][5] = a[5][6] = 1.0f;
+	}
+}
+
+static void b3StartRhs( float* g, const b3AvbdBody* body, const b3BodyState* state )
+{
+	float m = body->mass;
+	b3Vec3 dv = b3Sub( body->linearTarget, state->linearVelocity );
+	b3Vec3 dw = b3Vec3_zero;
+	if ( body->rotates )
+	{
+		dw = b3MulMV( body->inertia, b3Sub( body->angularTarget, state->angularVelocity ) );
+	}
+	g[0] = m * dv.x;
+	g[1] = m * dv.y;
+	g[2] = m * dv.z;
+	g[3] = 0.0f;
+	g[4] = dw.x;
+	g[5] = dw.y;
+	g[6] = dw.z;
+	g[7] = 0.0f;
+}
+
+static void b3ApplyStep( b3BodyState* state, const b3AvbdBody* body, const float* x )
+{
+	state->linearVelocity = b3Add( state->linearVelocity, (b3Vec3){ x[0], x[1], x[2] } );
+	if ( body->rotates )
+	{
+		state->angularVelocity = b3Add( state->angularVelocity, (b3Vec3){ x[4], x[5], x[6] } );
 	}
 }
 
 static void b3StepBody( b3AvbdSolver* solver, b3BodyState* states, int bodyIndex, int step )
+{
+	b3AvbdBody* body = solver->bodies + bodyIndex;
+	b3BodyFactor* factor = solver->bodyFactors + bodyIndex;
+	b3BodyState* state = states + bodyIndex;
+
+	float g[8];
+	b3StartRhs( g, body, state );
+
+	bool same = body->factored;
+	const int* refs = solver->refs + body->refStart;
+	for ( int i = 0; i < body->refCount; ++i )
+	{
+		int side = refs[i] & 1;
+		b3AvbdConstraint* constraint = solver->constraints + ( refs[i] >> 1 );
+		b3AvbdWide* wides = solver->wides + constraint->wideStart;
+		const b3BodyState* stateA =
+			constraint->indexA == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexA;
+		const b3BodyState* stateB =
+			constraint->indexB == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexB;
+
+		b3ComputeResiduals( constraint, wides, stateA, stateB );
+		constraint->fresh = false;
+
+		float impulses[B3_AVBD_MAX_JOINT_ROWS];
+		float stiffness[B3_AVBD_MAX_JOINT_ROWS];
+		if ( body->swept )
+		{
+			b3EvaluateRows( constraint, wides, false, impulses, stiffness );
+		}
+		else
+		{
+			b3CorrectLoad( constraint, wides, step );
+			uint32_t clampMask = b3EvaluateRows( constraint, wides, true, impulses, stiffness );
+			b3RecordStep( constraint, wides, clampMask, impulses, stiffness );
+		}
+
+		for ( int j = 0; j < constraint->rowCount; j += 4 )
+		{
+			float* kept = wides[j >> 2].sideStiffness[side];
+			same = same && b3SameW4( kept, stiffness + j );
+			b3StoreW4( kept, b3LoadW4( stiffness + j ) );
+		}
+		b3AddImpulses( g, constraint, wides, side, impulses );
+	}
+
+	if ( same == false )
+	{
+		b3StartBlock( factor->block, body );
+		for ( int i = 0; i < body->refCount; ++i )
+		{
+			int side = refs[i] & 1;
+			const b3AvbdConstraint* constraint = solver->constraints + ( refs[i] >> 1 );
+			b3AddStiffness( factor->block, constraint, solver->wides + constraint->wideStart, side,
+							side == 0 ? b3_keptSideA : b3_keptSideB );
+		}
+		b3FactorBlock( factor->block, factor->inverse, 6 );
+		body->factored = true;
+	}
+
+	b3SolveFactored( factor->block, factor->inverse, g, 6 );
+	b3ApplyStep( state, body, g );
+}
+
+// Take up what the penalties left over
+static void b3UpdateMultiplier( b3AvbdSolver* solver, const b3BodyState* states, b3AvbdConstraint* constraint )
+{
+	b3AvbdWide* wides = solver->wides + constraint->wideStart;
+	const b3BodyState* stateA =
+		constraint->indexA == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexA;
+	const b3BodyState* stateB =
+		constraint->indexB == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexB;
+	b3ComputeResiduals( constraint, wides, stateA, stateB );
+
+	float impulses[B3_AVBD_MAX_JOINT_ROWS];
+	float stiffness[B3_AVBD_MAX_JOINT_ROWS];
+	if ( constraint->fresh && constraint->evaluated )
+	{
+		for ( int i = 0; i < constraint->rowCount; i += 4 )
+		{
+			b3StoreW4( impulses + i, b3LoadW4( wides[i >> 2].impulse ) );
+		}
+	}
+	else
+	{
+		b3EvaluateRows( constraint, wides, false, impulses, stiffness );
+		b3StoreImpulses( constraint, wides, impulses );
+	}
+
+	// The residuals last until something moves, the impulses only until the multipliers change
+	constraint->fresh = constraint->owned;
+	constraint->evaluated = false;
+
+	int pointCount = constraint->manifold != NULL ? constraint->manifold->pointCount : 0;
+	for ( int i = 0; i < pointCount; ++i )
+	{
+		// A contact's multiplier holds what keeps it from going further in, and at most one push out of the
+		// overlap on top. Without the cap, a body wedged between contacts that can not all push out at once (a
+		// player inside a hull) winds the multiplier up step after step, and the machine is flung when it lets go.
+		const b3AvbdWide* w = wides + ( i >> 2 );
+		int lane = i & 3;
+		if ( ( constraint->normalMask & ( 1u << i ) ) != 0 && w->bias[lane] < 0.0f )
+		{
+			float hold = b3MaxFloat( impulses[i] + w->penalty[lane] * w->bias[lane], 0.0f );
+			impulses[i] = b3MinFloat( impulses[i], hold - w->mass[lane] * w->bias[lane] );
+		}
+	}
+
+	for ( int i = 0; i < constraint->rowCount; i += 4 )
+	{
+		b3AvbdWide* w = wides + ( i >> 2 );
+		b3FloatW4 lambda = b3LoadW4( w->lambda );
+		b3FloatW4 miss = b3SubW4( b3LoadW4( impulses + i ), lambda );
+		b3StoreW4( w->lambda, b3AddW4( lambda, b3MulW4( b3LoadW4( w->step ), miss ) ) );
+	}
+}
+
+static void b3SolveBody( b3AvbdSolver* solver, b3BodyState* states, int bodyIndex )
 {
 	const b3AvbdBody* body = solver->bodies + bodyIndex;
 	if ( body->refCount == 0 )
@@ -1936,73 +2594,6 @@ static void b3StepBody( b3AvbdSolver* solver, b3BodyState* states, int bodyIndex
 		return;
 	}
 
-	b3BodyState dummyState = b3_identityBodyState;
-	b3BodyState* state = states + bodyIndex;
-
-	float a[6][6] = { 0 };
-	float m = body->mass;
-	a[0][0] = m;
-	a[1][1] = m;
-	a[2][2] = m;
-
-	b3Vec3 dv = b3Sub( body->linearTarget, state->linearVelocity );
-	float g[6] = { m * dv.x, m * dv.y, m * dv.z, 0.0f, 0.0f, 0.0f };
-	int n = 3;
-
-	if ( body->rotates )
-	{
-		n = 6;
-		b3Vec3 dw = b3MulMV( body->inertia, b3Sub( body->angularTarget, state->angularVelocity ) );
-		g[3] = dw.x;
-		g[4] = dw.y;
-		g[5] = dw.z;
-		a[3][3] = body->inertia.cx.x;
-		a[4][3] = body->inertia.cx.y;
-		a[5][3] = body->inertia.cx.z;
-		a[4][4] = body->inertia.cy.y;
-		a[5][4] = body->inertia.cy.z;
-		a[5][5] = body->inertia.cz.z;
-	}
-
-	const int* refs = solver->refs + body->refStart;
-	for ( int i = 0; i < body->refCount; ++i )
-	{
-		int side = refs[i] & 1;
-		b3AvbdConstraint* constraint = solver->constraints + ( refs[i] >> 1 );
-		b3AvbdRow* rows = solver->rows + constraint->rowStart;
-		const b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
-		const b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
-
-		float impulses[B3_AVBD_MAX_JOINT_ROWS];
-		float stiffness[B3_AVBD_MAX_JOINT_ROWS];
-		if ( body->swept == false )
-		{
-			b3CorrectLoad( constraint, rows, stateA, stateB, step );
-		}
-		uint32_t clampMask = b3EvaluateRows( constraint, rows, stateA, stateB, body->swept == false, impulses, stiffness );
-		b3RecordStep( constraint, rows, stateA, stateB, clampMask, impulses, stiffness );
-
-		float sign = side == 0 ? -1.0f : 1.0f;
-		for ( int j = 0; j < constraint->rowCount; ++j )
-		{
-			const b3AvbdRow* row = rows + j;
-			b3Vec3 angular = side == 0 ? row->angularA : row->angularB;
-			b3AddRow( a, g, n, row->axis, angular, sign * impulses[j], stiffness[j] );
-		}
-	}
-
-	b3SolveSymmetric( a, g, n );
-
-	state->linearVelocity = b3Add( state->linearVelocity, (b3Vec3){ g[0], g[1], g[2] } );
-	if ( n == 6 )
-	{
-		state->angularVelocity = b3Add( state->angularVelocity, (b3Vec3){ g[3], g[4], g[5] } );
-	}
-}
-
-static void b3SolveBody( b3AvbdSolver* solver, b3BodyState* states, int bodyIndex )
-{
-	const b3AvbdBody* body = solver->bodies + bodyIndex;
 	int stepCount = body->swept ? 1 : B3_AVBD_MAX_LIMIT_STEPS;
 	for ( int step = 0; step < stepCount; ++step )
 	{
@@ -2014,7 +2605,7 @@ static void b3SolveBody( b3AvbdSolver* solver, b3BodyState* states, int bodyInde
 		}
 		if ( changed == false )
 		{
-			return;
+			break;
 		}
 	}
 }
@@ -2031,8 +2622,7 @@ static void b3UpdateGroupArms( b3AvbdSolver* solver, b3StepContext* context )
 		for ( int j = 0; j < group->bodyCount; ++j )
 		{
 			int index = indices[j];
-			b3Vec3 arm =
-				b3Add( b3SubPos( context->sims[index].center, origin ), context->states[index].deltaPosition );
+			b3Vec3 arm = b3Add( b3SubPos( context->sims[index].center, origin ), context->states[index].deltaPosition );
 			solver->arms[index] = arm;
 			center = b3MulAdd( center, solver->bodies[index].mass, arm );
 			mass += solver->bodies[index].mass;
@@ -2050,9 +2640,8 @@ static void b3UpdateGroupArms( b3AvbdSolver* solver, b3StepContext* context )
 // Move a whole jointed group as one rigid body. Its joints do not feel it, so only outside forces matter.
 static void b3SolveGroup( b3AvbdSolver* solver, b3BodyState* states, const b3AvbdGroup* group )
 {
-	b3BodyState dummyState = b3_identityBodyState;
-	float a[6][6] = { 0 };
-	float g[6] = { 0 };
+	b3Matrix6 a = { 0 };
+	float g[8] = { 0 };
 	b3Vec3 linear = b3Vec3_zero;
 	b3Vec3 angular = b3Vec3_zero;
 	int n = group->rotates ? 6 : 3;
@@ -2069,59 +2658,80 @@ static void b3SolveGroup( b3AvbdSolver* solver, b3BodyState* states, const b3Avb
 		linear = b3Add( linear, p );
 		angular = b3Add( angular, b3Cross( r, p ) );
 		float m = body->mass;
-		a[3][3] += m * ( r.y * r.y + r.z * r.z );
-		a[4][4] += m * ( r.x * r.x + r.z * r.z );
-		a[5][5] += m * ( r.x * r.x + r.y * r.y );
-		a[4][3] -= m * r.x * r.y;
-		a[5][3] -= m * r.x * r.z;
-		a[5][4] -= m * r.y * r.z;
+		a[3][4] += m * ( r.y * r.y + r.z * r.z );
+		a[4][5] += m * ( r.x * r.x + r.z * r.z );
+		a[5][6] += m * ( r.x * r.x + r.y * r.y );
+		a[3][5] -= m * r.x * r.y;
+		a[3][6] -= m * r.x * r.z;
+		a[4][6] -= m * r.y * r.z;
 		if ( body->rotates )
 		{
 			b3Vec3 dw = b3Sub( body->angularTarget, states[index].angularVelocity );
 			angular = b3Add( angular, b3MulMV( body->inertia, dw ) );
-			a[3][3] += body->inertia.cx.x;
-			a[4][3] += body->inertia.cx.y;
-			a[5][3] += body->inertia.cx.z;
-			a[4][4] += body->inertia.cy.y;
-			a[5][4] += body->inertia.cy.z;
-			a[5][5] += body->inertia.cz.z;
+			a[3][4] += body->inertia.cx.x;
+			a[3][5] += body->inertia.cx.y;
+			a[3][6] += body->inertia.cx.z;
+			a[4][5] += body->inertia.cy.y;
+			a[4][6] += body->inertia.cy.z;
+			a[5][6] += body->inertia.cz.z;
 		}
 	}
 	g[0] = linear.x;
 	g[1] = linear.y;
 	g[2] = linear.z;
-	g[3] = angular.x;
-	g[4] = angular.y;
-	g[5] = angular.z;
+	g[4] = angular.x;
+	g[5] = angular.y;
+	g[6] = angular.z;
 
 	const int* refs = solver->groupRefs + group->refStart;
+	b3FloatW4 columns[9];
+	b3LoadBlock( columns, a );
 	for ( int i = 0; i < group->refCount; ++i )
 	{
 		int side = refs[i] & 1;
-		const b3AvbdConstraint* constraint = solver->constraints + ( refs[i] >> 1 );
-		const b3AvbdRow* rows = solver->rows + constraint->rowStart;
-		const b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
-		const b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
+		b3AvbdConstraint* constraint = solver->constraints + ( refs[i] >> 1 );
+		b3AvbdWide* wides = solver->wides + constraint->wideStart;
+		const b3BodyState* stateA =
+			constraint->indexA == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexA;
+		const b3BodyState* stateB =
+			constraint->indexB == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexB;
 		int index = side == 0 ? constraint->indexA : constraint->indexB;
 		float impulses[B3_AVBD_MAX_JOINT_ROWS];
 		float stiffness[B3_AVBD_MAX_JOINT_ROWS];
-		b3EvaluateRows( constraint, rows, stateA, stateB, false, impulses, stiffness );
+		b3ComputeResiduals( constraint, wides, stateA, stateB );
+		b3EvaluateRows( constraint, wides, false, impulses, stiffness );
 		for ( int j = 0; j < constraint->rowCount; ++j )
 		{
-			b3Vec3 axis = rows[j].axis;
+			const b3AvbdWide* wide = wides + ( j >> 2 );
+			int lane = j & 3;
+			b3Vec3 axis = { wide->axisX[lane], wide->axisY[lane], wide->axisZ[lane] };
 			b3Vec3 moment = b3Cross( solver->arms[index], axis );
-			if ( solver->bodies[index].rotates )
+			if ( constraint->rotates[side] )
 			{
-				moment = b3Add( moment, side == 0 ? rows[j].angularA : rows[j].angularB );
+				const float* x = side == 0 ? wide->angularAX : wide->angularBX;
+				moment = b3Add( moment, (b3Vec3){ x[lane], x[4 + lane], x[8 + lane] } );
 			}
-			b3AddRow( a, g, n, axis, moment, side == 0 ? -impulses[j] : impulses[j], stiffness[j] );
+			const float l[4] = { axis.x, axis.y, axis.z, 0.0f };
+			const float w[4] = { moment.x, moment.y, moment.z, 0.0f };
+			b3FloatW4 linearRow = b3LoadW4( l );
+			b3FloatW4 angularRow = b3LoadW4( w );
+			b3FloatW4 p = b3SplatW4( side == 0 ? -impulses[j] : impulses[j] );
+			b3StoreW4( g, b3AddW4( b3LoadW4( g ), b3MulW4( p, linearRow ) ) );
+			b3StoreW4( g + 4, b3AddW4( b3LoadW4( g + 4 ), b3MulW4( p, angularRow ) ) );
+			if ( stiffness[j] != 0.0f )
+			{
+				b3AddRow( columns, linearRow, angularRow, l, w, stiffness[j] );
+			}
 		}
 	}
+	b3StoreBlock( a, columns );
 
-	b3SolveSymmetric( a, g, n );
+	float inverses[8];
+	b3FactorBlock( a, inverses, n );
+	b3SolveFactored( a, inverses, g, n );
 
 	b3Vec3 dv = { g[0], g[1], g[2] };
-	b3Vec3 dw = n == 6 ? (b3Vec3){ g[3], g[4], g[5] } : b3Vec3_zero;
+	b3Vec3 dw = n == 6 ? (b3Vec3){ g[4], g[5], g[6] } : b3Vec3_zero;
 	for ( int i = 0; i < group->bodyCount; ++i )
 	{
 		int index = indices[i];
@@ -2134,130 +2744,238 @@ static void b3SolveGroup( b3AvbdSolver* solver, b3BodyState* states, const b3Avb
 	}
 }
 
-// One exact block step over every body of a jointed group
-static void b3StepGroupFactor( b3AvbdSolver* solver, b3BodyState* states, b3GroupFactor* factor, int step )
+B3_FORCE_INLINE void b3MarkDirty( b3GroupFactor* factor, const int* slot )
 {
-	b3BodyState dummyState = b3_identityBodyState;
-	int n = factor->nodeCount;
-	memset( factor->blocks, 0, ( n + factor->blockCount ) * 36 * sizeof( float ) );
-
-	for ( int i = 0; i < n; ++i )
+	for ( int side = 0; side < 2; ++side )
 	{
-		int index = factor->bodies[i];
-		const b3AvbdBody* body = solver->bodies + index;
-		float( *a )[6] = factor->blocks[i];
-		float* g = factor->rhs[i];
-		float m = body->mass;
-		b3Vec3 dv = b3Sub( body->linearTarget, states[index].linearVelocity );
-		a[0][0] = a[1][1] = a[2][2] = m;
-		g[0] = m * dv.x;
-		g[1] = m * dv.y;
-		g[2] = m * dv.z;
-		if ( body->rotates )
+		if ( slot[side] != B3_NULL_INDEX )
 		{
-			b3Vec3 dw = b3MulMV( body->inertia, b3Sub( body->angularTarget, states[index].angularVelocity ) );
-			g[3] = dw.x;
-			g[4] = dw.y;
-			g[5] = dw.z;
-			a[3][3] = body->inertia.cx.x;
-			a[4][3] = body->inertia.cx.y;
-			a[5][3] = body->inertia.cx.z;
-			a[4][4] = body->inertia.cy.y;
-			a[5][4] = body->inertia.cy.z;
-			a[5][5] = body->inertia.cz.z;
+			factor->dirty[slot[side]] = true;
 		}
-		else
+	}
+}
+
+// Put together the columns of the dirty nodes
+static void b3AssembleGroup( const b3AvbdSolver* solver, b3GroupFactor* factor )
+{
+	const bool* dirty = factor->dirty;
+	for ( int i = 0; i < factor->nodeCount; ++i )
+	{
+		if ( dirty[i] )
 		{
-			a[3][3] = a[4][4] = a[5][5] = 1.0f;
-			g[3] = g[4] = g[5] = 0.0f;
+			b3StartBlock( factor->diagonals[i], solver->bodies + factor->bodies[i] );
+			int first = factor->columnStart[i];
+			memset( factor->blocks + first, 0, ( factor->columnStart[i + 1] - first ) * sizeof( b3Matrix6 ) );
 		}
 	}
 
 	for ( int i = 0; i < factor->constraintCount; ++i )
 	{
-		b3AvbdConstraint* constraint = solver->constraints + factor->constraints[i];
-		b3AvbdRow* rows = solver->rows + constraint->rowStart;
-		const b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
-		const b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
+		const b3AvbdConstraint* constraint = solver->constraints + factor->constraints[i];
+		const b3AvbdWide* wides = solver->wides + constraint->wideStart;
 		const int* slot = factor->slots + 3 * i;
-		bool rotatesA = slot[0] != B3_NULL_INDEX && solver->bodies[constraint->indexA].rotates;
-		bool rotatesB = slot[1] != B3_NULL_INDEX && solver->bodies[constraint->indexB].rotates;
-
-		float impulses[B3_AVBD_MAX_JOINT_ROWS];
-		float stiffness[B3_AVBD_MAX_JOINT_ROWS];
-		b3CorrectLoad( constraint, rows, stateA, stateB, step );
-		uint32_t clampMask = b3EvaluateRows( constraint, rows, stateA, stateB, true, impulses, stiffness );
-		b3RecordStep( constraint, rows, stateA, stateB, clampMask, impulses, stiffness );
-
-		for ( int j = 0; j < constraint->rowCount; ++j )
+		for ( int side = 0; side < 2; ++side )
 		{
-			const b3AvbdRow* row = rows + j;
-			b3Vec3 angularA = rotatesA ? row->angularA : b3Vec3_zero;
-			b3Vec3 angularB = rotatesB ? row->angularB : b3Vec3_zero;
-			if ( slot[0] != B3_NULL_INDEX )
+			if ( slot[side] != B3_NULL_INDEX && dirty[slot[side]] )
 			{
-				b3AddRow( factor->blocks[slot[0]], factor->rhs[slot[0]], 6, row->axis, angularA, -impulses[j], stiffness[j] );
+				b3AddStiffness( factor->diagonals[slot[side]], constraint, wides, side, b3_keptStep );
 			}
-			if ( slot[1] != B3_NULL_INDEX )
+		}
+
+		if ( slot[2] == B3_NULL_INDEX || dirty[b3MinInt( slot[0], slot[1] )] == false )
+		{
+			continue;
+		}
+		float ( *block )[8] = factor->blocks[slot[2] - factor->nodeCount];
+		int rowSide = slot[0] > slot[1] ? 0 : 1;
+		for ( int start = 0; start < constraint->rowCount; start += 4 )
+		{
+			const b3AvbdWide* w = wides + ( start >> 2 );
+			b3SideRows down = b3GetSideRows( constraint, w, rowSide );
+			b3SideRows across = b3GetSideRows( constraint, w, 1 - rowSide );
+			int count = b3MinInt( 4, constraint->rowCount - start );
+			for ( int j = 0; j < count; ++j )
 			{
-				b3AddRow( factor->blocks[slot[1]], factor->rhs[slot[1]], 6, row->axis, angularB, impulses[j], stiffness[j] );
-			}
-			if ( slot[2] != B3_NULL_INDEX && stiffness[j] != 0.0f )
-			{
-				const float JA[6] = { row->axis.x, row->axis.y, row->axis.z, angularA.x, angularA.y, angularA.z };
-				const float JB[6] = { row->axis.x, row->axis.y, row->axis.z, angularB.x, angularB.y, angularB.z };
-				const float* JR = slot[0] > slot[1] ? JA : JB;
-				const float* JC = slot[0] > slot[1] ? JB : JA;
-				float( *block )[6] = factor->blocks[slot[2]];
+				b3FloatW4 k = b3SplatW4( w->stepStiffness[j] );
+				if ( w->stepStiffness[j] == 0.0f )
+				{
+					continue;
+				}
+				float scale[8];
+				b3StoreW4( scale, b3MulW4( k, down.linear[j] ) );
+				b3StoreW4( scale + 4, b3MulW4( k, down.angular[j] ) );
 				for ( int r = 0; r < 6; ++r )
 				{
-					float kJ = stiffness[j] * JR[r];
-					for ( int c = 0; c < 6; ++c )
+					if ( scale[B3_LANE( r )] == 0.0f )
 					{
-						block[r][c] -= kJ * JC[c];
+						continue;
 					}
+					b3FloatW4 s = b3SplatW4( scale[B3_LANE( r )] );
+					b3StoreW4( block[r], b3SubW4( b3LoadW4( block[r] ), b3MulW4( s, across.linear[j] ) ) );
+					b3StoreW4( block[r] + 4, b3SubW4( b3LoadW4( block[r] + 4 ), b3MulW4( s, across.angular[j] ) ) );
 				}
 			}
 		}
 	}
+}
+
+// Sum of six columns scaled by six numbers
+B3_FORCE_INLINE b3FloatW4 b3CombineColumns( const b3Matrix6 columns, int part, const float* scale, int stride )
+{
+	b3FloatW4 sum = b3MulW4( b3LoadW4( columns[0] + part ), b3SplatW4( scale[0] ) );
+	for ( int k = 1; k < 6; ++k )
+	{
+		sum = b3AddW4( sum, b3MulW4( b3LoadW4( columns[k] + part ),
+									 b3SplatW4( scale[stride == 1 ? B3_LANE( k ) : k * stride] ) ) );
+	}
+	return sum;
+}
+
+// What blocks j and k of an eliminated column take from the block they share
+static void b3ComputeUpdate( const b3GroupFactor* factor, int j, int k, b3Matrix6 out )
+{
+	if ( j == k )
+	{
+		for ( int c = 0; c < 6; ++c )
+		{
+			if ( c < 3 )
+			{
+				b3StoreW4( out[c], b3CombineColumns( factor->solved[j], 0, factor->blocks[j][c], 1 ) );
+			}
+			b3StoreW4( out[c] + 4, b3CombineColumns( factor->solved[j], 4, factor->blocks[j][c], 1 ) );
+		}
+		return;
+	}
+	for ( int r = 0; r < 6; ++r )
+	{
+		const float* scale = factor->solved[j][0] + B3_LANE( r );
+		b3StoreW4( out[r], b3CombineColumns( factor->transposes[k], 0, scale, 8 ) );
+		b3StoreW4( out[r] + 4, b3CombineColumns( factor->transposes[k], 4, scale, 8 ) );
+	}
+}
+
+static void b3ApplyUpdate( b3Matrix6 target, const b3Matrix6 update, bool diagonal )
+{
+	for ( int c = 0; c < 6; ++c )
+	{
+		if ( c < 3 || diagonal == false )
+		{
+			b3StoreW4( target[c], b3SubW4( b3LoadW4( target[c] ), b3LoadW4( update[c] ) ) );
+		}
+		b3StoreW4( target[c] + 4, b3SubW4( b3LoadW4( target[c] + 4 ), b3LoadW4( update[c] + 4 ) ) );
+	}
+}
+
+// One exact block step over every body of a jointed group
+static void b3StepGroupFactor( b3AvbdSolver* solver, b3BodyState* states, b3GroupFactor* factor, int step )
+{
+	int n = factor->nodeCount;
+	bool* dirty = factor->dirty;
 
 	for ( int i = 0; i < n; ++i )
 	{
-		float( *d )[6] = factor->blocks[i];
-		b3FactorSymmetric( d, 6 );
+		int index = factor->bodies[i];
+		b3StartRhs( factor->rhs[i], solver->bodies + index, states + index );
+	}
 
+	for ( int i = 0; i < factor->constraintCount; ++i )
+	{
+		b3AvbdConstraint* constraint = solver->constraints + factor->constraints[i];
+		b3AvbdWide* wides = solver->wides + constraint->wideStart;
+		const b3BodyState* stateA =
+			constraint->indexA == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexA;
+		const b3BodyState* stateB =
+			constraint->indexB == B3_NULL_INDEX ? &b3_identityBodyState : states + constraint->indexB;
+		const int* slot = factor->slots + 3 * i;
+
+		float impulses[B3_AVBD_MAX_JOINT_ROWS];
+		float stiffness[B3_AVBD_MAX_JOINT_ROWS];
+		b3ComputeResiduals( constraint, wides, stateA, stateB );
+		constraint->fresh = false;
+		b3CorrectLoad( constraint, wides, step );
+		uint32_t clampMask = b3EvaluateRows( constraint, wides, true, impulses, stiffness );
+
+		bool same = true;
+		for ( int j = 0; j < constraint->rowCount; j += 4 )
+		{
+			same = same && b3SameW4( wides[j >> 2].stepStiffness, stiffness + j );
+		}
+		if ( same == false )
+		{
+			b3MarkDirty( factor, slot );
+		}
+		b3RecordStep( constraint, wides, clampMask, impulses, stiffness );
+
+		if ( slot[0] != B3_NULL_INDEX )
+		{
+			b3AddImpulses( factor->rhs[slot[0]], constraint, wides, 0, impulses );
+		}
+		if ( slot[1] != B3_NULL_INDEX )
+		{
+			b3AddImpulses( factor->rhs[slot[1]], constraint, wides, 1, impulses );
+		}
+	}
+
+	// A node that changes takes everything it is eliminated into with it
+	bool anyDirty = false;
+	for ( int i = 0; i < n; ++i )
+	{
+		if ( dirty[i] == false )
+		{
+			continue;
+		}
+		anyDirty = true;
+		for ( int j = factor->columnStart[i]; j < factor->columnStart[i + 1]; ++j )
+		{
+			dirty[factor->rows[j]] = true;
+		}
+	}
+	if ( anyDirty )
+	{
+		b3AssembleGroup( solver, factor );
+	}
+
+	for ( int i = 0; i < n; ++i )
+	{
 		int first = factor->columnStart[i];
 		int end = factor->columnStart[i + 1];
-		const int* target = factor->targets + factor->targetStart[i];
+		if ( dirty[i] )
+		{
+			b3FactorBlock( factor->diagonals[i], factor->inverses[i], 6 );
+			for ( int j = first; j < end; ++j )
+			{
+				b3TransposeBlock( factor->blocks[j], factor->transposes[j] );
+				b3SolveFactoredBlock( factor->diagonals[i], factor->inverses[i], factor->transposes[j],
+									  factor->solved[j] );
+			}
+		}
+
 		for ( int j = first; j < end; ++j )
 		{
-			float( *b )[6] = factor->blocks[n + j];
-			float w[6][6];
-			memcpy( w, b, sizeof( w ) );
 			float* g = factor->rhs[factor->rows[j]];
-			for ( int r = 0; r < 6; ++r )
+			b3StoreW4( g, b3SubW4( b3LoadW4( g ), b3CombineColumns( factor->solved[j], 0, factor->rhs[i], 1 ) ) );
+			b3StoreW4( g + 4,
+					   b3SubW4( b3LoadW4( g + 4 ), b3CombineColumns( factor->solved[j], 4, factor->rhs[i], 1 ) ) );
+		}
+
+		int t = factor->targetStart[i];
+		for ( int j = first; j < end && anyDirty; ++j )
+		{
+			for ( int k = first; k <= j; ++k, ++t )
 			{
-				b3SolveFactored( d, w[r], 6 );
-				float s = 0.0f;
-				for ( int c = 0; c < 6; ++c )
+				if ( dirty[factor->rows[k]] == false )
 				{
-					s += w[r][c] * factor->rhs[i][c];
+					continue;
 				}
-				g[r] -= s;
-			}
-			for ( int k = first; k <= j; ++k )
-			{
-				const float( *other )[6] = (const float( * )[6])factor->blocks[n + k];
-				float( *out )[6] = factor->blocks[*target++];
-				for ( int r = 0; r < 6; ++r )
+				b3Matrix6 local;
+				float ( *update )[8] = factor->updates != NULL ? factor->updates[t] : local;
+				if ( dirty[i] || factor->updates == NULL )
 				{
-					int columns = k == j ? r + 1 : 6;
-					for ( int c = 0; c < columns; ++c )
-					{
-						out[r][c] -= w[r][0] * other[c][0] + w[r][1] * other[c][1] + w[r][2] * other[c][2] +
-									 w[r][3] * other[c][3] + w[r][4] * other[c][4] + w[r][5] * other[c][5];
-					}
+					b3ComputeUpdate( factor, j, k, update );
 				}
+				int target = factor->targets[t];
+				b3ApplyUpdate( target < n ? factor->diagonals[target] : factor->blocks[target - n], update,
+							   target < n );
 			}
 		}
 	}
@@ -2265,31 +2983,34 @@ static void b3StepGroupFactor( b3AvbdSolver* solver, b3BodyState* states, b3Grou
 	for ( int i = n - 1; i >= 0; --i )
 	{
 		float* x = factor->rhs[i];
+		b3FloatW4 linear = b3LoadW4( x );
+		b3FloatW4 angular = b3LoadW4( x + 4 );
 		for ( int j = factor->columnStart[i]; j < factor->columnStart[i + 1]; ++j )
 		{
-			const float( *b )[6] = (const float( * )[6])factor->blocks[n + j];
+			const float ( *b )[8] = (const float ( * )[8])factor->blocks[j];
 			const float* y = factor->rhs[factor->rows[j]];
 			for ( int r = 0; r < 6; ++r )
 			{
-				for ( int c = 0; c < 6; ++c )
-				{
-					x[c] -= b[r][c] * y[r];
-				}
+				b3FloatW4 s = b3SplatW4( y[B3_LANE( r )] );
+				linear = b3SubW4( linear, b3MulW4( b3LoadW4( b[r] ), s ) );
+				angular = b3SubW4( angular, b3MulW4( b3LoadW4( b[r] + 4 ), s ) );
 			}
 		}
-		b3SolveFactored( factor->blocks[i], x, 6 );
+		b3StoreW4( x, linear );
+		b3StoreW4( x + 4, angular );
+		b3SolveFactored( factor->diagonals[i], factor->inverses[i], x, 6 );
+		b3ApplyStep( states + factor->bodies[i], solver->bodies + factor->bodies[i], x );
+	}
 
-		b3BodyState* state = states + factor->bodies[i];
-		state->linearVelocity = b3Add( state->linearVelocity, (b3Vec3){ x[0], x[1], x[2] } );
-		if ( solver->bodies[factor->bodies[i]].rotates )
-		{
-			state->angularVelocity = b3Add( state->angularVelocity, (b3Vec3){ x[3], x[4], x[5] } );
-		}
+	if ( anyDirty )
+	{
+		memset( dirty, 0, n * sizeof( bool ) );
 	}
 }
 
-static void b3SolveGroupFactor( b3AvbdSolver* solver, b3BodyState* states, b3GroupFactor* factor )
+static void b3SolveGroupFactor( b3AvbdSolver* solver, b3BodyState* states, const b3AvbdGroup* group )
 {
+	b3GroupFactor* factor = group->factor;
 	for ( int step = 0; step < B3_AVBD_MAX_LIMIT_STEPS; ++step )
 	{
 		b3StepGroupFactor( solver, states, factor, step );
@@ -2300,43 +3021,16 @@ static void b3SolveGroupFactor( b3AvbdSolver* solver, b3BodyState* states, b3Gro
 		}
 		if ( changed == false )
 		{
-			return;
+			break;
 		}
 	}
 }
 
 static void b3UpdateMultipliers( b3AvbdSolver* solver, b3BodyState* states )
 {
-	b3BodyState dummyState = b3_identityBodyState;
 	for ( int i = 0; i < solver->constraintCount; ++i )
 	{
-		const b3AvbdConstraint* constraint = solver->constraints + i;
-		b3AvbdRow* rows = solver->rows + constraint->rowStart;
-		const b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
-		const b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
-
-		float impulses[B3_AVBD_MAX_JOINT_ROWS];
-		float stiffness[B3_AVBD_MAX_JOINT_ROWS];
-		b3EvaluateRows( constraint, rows, stateA, stateB, false, impulses, stiffness );
-		for ( int j = 0; j < constraint->rowCount; ++j )
-		{
-			rows[j].impulse = impulses[j];
-			if ( rows[j].soft )
-			{
-				continue;
-			}
-
-			// A contact's multiplier holds what keeps it from going further in, and at most one push out of the
-			// overlap on top. Without the cap, a body wedged between contacts that can not all push out at once (a
-			// player inside a hull) winds the multiplier up step after step, and the machine is flung when it lets go.
-			float target = impulses[j];
-			if ( rows[j].type == b3_avbdNormal && rows[j].bias < 0.0f )
-			{
-				float hold = b3MaxFloat( target + rows[j].penalty * rows[j].bias, 0.0f );
-				target = b3MinFloat( target, hold - rows[j].mass * rows[j].bias );
-			}
-			rows[j].lambda += rows[j].step * ( target - rows[j].lambda );
-		}
+		b3UpdateMultiplier( solver, states, solver->constraints + i );
 	}
 }
 
@@ -2407,11 +3101,21 @@ static void b3GuessVelocities( b3AvbdSolver* solver, b3StepContext* context )
 		{
 			int side = refs[j] & 1;
 			const b3AvbdConstraint* constraint = solver->constraints + ( refs[j] >> 1 );
-			const b3AvbdRow* rows = solver->rows + constraint->rowStart;
-			for ( int k = 0; k < constraint->rowCount; ++k )
+			const b3AvbdWide* wides = solver->wides + constraint->wideStart;
+			for ( int k = 0; k < constraint->rowCount; k += 4 )
 			{
-				float rate = b3Dot( rows[k].axis, dv ) + b3Dot( side == 0 ? rows[k].angularA : rows[k].angularB, dw );
-				work += side == 0 ? rows[k].impulse * rate : -rows[k].impulse * rate;
+				const b3AvbdWide* w = wides + ( k >> 2 );
+				const float* angular = side == 0 ? w->angularAX : w->angularBX;
+				b3FloatW4 rate =
+					b3AddW4( b3DotRowsW4( w->axisX, b3SplatW4( dv.x ), b3SplatW4( dv.y ), b3SplatW4( dv.z ) ),
+							 b3DotRowsW4( angular, b3SplatW4( dw.x ), b3SplatW4( dw.y ), b3SplatW4( dw.z ) ) );
+				float rowWork[4];
+				b3StoreW4( rowWork, b3MulW4( b3LoadW4( w->impulse ), rate ) );
+				int count = b3MinInt( 4, constraint->rowCount - k );
+				for ( int m = 0; m < count; ++m )
+				{
+					work += side == 0 ? rowWork[m] : -rowWork[m];
+				}
 			}
 		}
 
@@ -2436,6 +3140,10 @@ static void b3AvbdIterate( b3AvbdSolver* solver, b3StepContext* context, int ite
 		if ( pass != b3_avbdRestitutionPass )
 		{
 			b3RunGuestJoints( solver, context, false, useBias );
+			for ( int i = 0; i < solver->constraintCount && solver->guestCount > 0; ++i )
+			{
+				solver->constraints[i].fresh = false;
+			}
 		}
 
 		// Alternate direction so error travels both ways along a chain and no side of a machine is favored
@@ -2450,7 +3158,7 @@ static void b3AvbdIterate( b3AvbdSolver* solver, b3StepContext* context, int ite
 			}
 			else if ( solver->groupBodies[solver->groups[groupIndex].bodyStart] == index )
 			{
-				b3SolveGroupFactor( solver, context->states, solver->groups[groupIndex].factor );
+				b3SolveGroupFactor( solver, context->states, solver->groups + groupIndex );
 			}
 		}
 		for ( int i = 0; i < solver->groupCount; ++i )
@@ -2496,7 +3204,7 @@ static void b3StoreRowImpulses( b3AvbdSolver* solver )
 		const b3AvbdRow* rows = solver->rows + constraint->rowStart;
 		for ( int j = 0; j < constraint->rowCount; ++j )
 		{
-			*rows[j].store = rows[j].impulse;
+			*rows[j].store = solver->wides[constraint->wideStart + ( j >> 2 )].impulse[j & 3];
 		}
 	}
 }
@@ -2507,6 +3215,14 @@ void b3AvbdBeginSubstep( b3AvbdSolver* solver, b3StepContext* context )
 	{
 		solver->bodies[i].linearStart = context->states[i].linearVelocity;
 		solver->bodies[i].angularStart = context->states[i].angularVelocity;
+	}
+}
+
+static void b3ForgetFactor( b3AvbdSolver* solver, int bodyIndex )
+{
+	if ( bodyIndex != B3_NULL_INDEX )
+	{
+		solver->bodies[bodyIndex].factored = false;
 	}
 }
 
@@ -2522,22 +3238,46 @@ void b3AvbdSolve( b3AvbdSolver* solver, b3StepContext* context )
 	}
 
 	float contactSpeed = context->world->contactSpeed;
+	int rowStart = solver->jointRowStart;
+	int wideStart = solver->jointWideStart;
 	for ( int i = 0; i < solver->constraintCount; ++i )
 	{
 		b3AvbdConstraint* constraint = solver->constraints + i;
-		b3AvbdRow* rows = solver->rows + constraint->rowStart;
 		b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
 		b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
 		if ( constraint->joint != NULL )
 		{
-			constraint->rowCount = b3BuildJointRows( context, constraint->joint, stateA, stateB, rows );
+			constraint->rowStart = rowStart;
+			constraint->wideStart = wideStart;
+			constraint->rowCount =
+				b3BuildJointRows( context, constraint->joint, stateA, stateB, solver->rows + rowStart );
+			rowStart += constraint->rowCount;
+			wideStart += B3_AVBD_WIDE_COUNT( constraint->rowCount );
+			b3PackRows( solver, constraint );
+			b3ForgetFactor( solver, constraint->indexA );
+			b3ForgetFactor( solver, constraint->indexB );
 		}
 		else
 		{
-			b3UpdateContactBias( constraint, rows, stateA, stateB, context->inv_h, contactSpeed, true );
-			for ( int j = 0; j < constraint->rowCount; ++j )
+			b3AvbdWide* wides = solver->wides + constraint->wideStart;
+			b3UpdateContactBias( constraint, wides, stateA, stateB, context->inv_h, contactSpeed, true );
+			constraint->fresh = false;
+			for ( int j = 0; j < constraint->rowCount; j += 4 )
 			{
-				rows[j].lambda *= 1.0f - B3_AVBD_CONTACT_FADE;
+				float* lambda = wides[j >> 2].lambda;
+				b3StoreW4( lambda, b3MulW4( b3LoadW4( lambda ), b3SplatW4( 1.0f - B3_AVBD_CONTACT_FADE ) ) );
+			}
+		}
+	}
+
+	for ( int i = 0; i < solver->groupCount; ++i )
+	{
+		b3GroupFactor* factor = solver->groups[i].factor;
+		for ( int j = 0; factor != NULL && j < factor->constraintCount; ++j )
+		{
+			if ( solver->constraints[factor->constraints[j]].joint != NULL )
+			{
+				b3MarkDirty( factor, factor->slots + 3 * j );
 			}
 		}
 	}
@@ -2564,17 +3304,18 @@ void b3AvbdRelax( b3AvbdSolver* solver, b3StepContext* context )
 	for ( int i = 0; i < solver->constraintCount; ++i )
 	{
 		b3AvbdConstraint* constraint = solver->constraints + i;
-		b3AvbdRow* rows = solver->rows + constraint->rowStart;
+		b3AvbdWide* wides = solver->wides + constraint->wideStart;
 		b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
 		b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
+		constraint->fresh = false;
 		if ( constraint->joint == NULL )
 		{
-			b3UpdateContactBias( constraint, rows, stateA, stateB, context->inv_h, 0.0f, false );
+			b3UpdateContactBias( constraint, wides, stateA, stateB, context->inv_h, 0.0f, false );
 			continue;
 		}
-		for ( int j = 0; j < constraint->rowCount; ++j )
+		for ( int j = 0; j < constraint->rowCount; j += 4 )
 		{
-			rows[j].bias = rows[j].relaxBias;
+			b3StoreW4( wides[j >> 2].bias, b3LoadW4( wides[j >> 2].relaxBias ) );
 		}
 	}
 
@@ -2602,8 +3343,8 @@ void b3AvbdRelax( b3AvbdSolver* solver, b3StepContext* context )
 	}
 }
 
-// Bounces are one more solve, for the change in velocity they cause. Joints and resting contacts take part, so an impact
-// travels through a machine or a stack within the step.
+// Bounces are one more solve, for the change in velocity they cause. Joints and resting contacts take part, so an
+// impact travels through a machine or a stack within the step.
 static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context )
 {
 	b3BodyState* states = context->states;
@@ -2619,22 +3360,26 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 	bool armed = false;
 	for ( int i = 0; i < solver->constraintCount; ++i )
 	{
-		const b3AvbdConstraint* constraint = solver->constraints + i;
+		b3AvbdConstraint* constraint = solver->constraints + i;
 		b3AvbdRow* rows = solver->rows + constraint->rowStart;
+		b3AvbdWide* wides = solver->wides + constraint->wideStart;
 		const b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
 		const b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
 		b3Vec3 v = b3Sub( stateB->linearVelocity, stateA->linearVelocity );
 		if ( constraint->manifold != NULL )
 		{
-			b3UpdateContactBias( constraint, rows, stateA, stateB, context->inv_h, 0.0f, false );
+			b3UpdateContactBias( constraint, wides, stateA, stateB, context->inv_h, 0.0f, false );
 		}
 
+		constraint->fresh = false;
 		for ( int j = 0; j < constraint->rowCount; ++j )
 		{
 			b3AvbdRow* row = rows + j;
-			row->lambda = 0.0f;
-			row->impulse = 0.0f;
-			row->step = 1.0f;
+			b3AvbdWide* w = wides + ( j >> 2 );
+			int lane = j & 3;
+			w->lambda[lane] = 0.0f;
+			w->impulse[lane] = 0.0f;
+			w->step[lane] = row->soft ? 0.0f : 1.0f;
 
 			float speed = b3Dot( row->axis, v ) + b3Dot( row->angularB, stateB->angularVelocity ) -
 						  b3Dot( row->angularA, stateA->angularVelocity );
@@ -2645,13 +3390,13 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 
 				// The total is zero for speculative points
 				float compression = cp->totalNormalImpulse;
-				row->penalty = B3_AVBD_RESTITUTION_PENALTY * row->mass;
+				w->penalty[lane] = B3_AVBD_RESTITUTION_PENALTY * w->mass[lane];
 				if ( restitution > 0.0f && cp->relativeVelocity < -threshold && compression > 0.0f )
 				{
 					// Poisson restitution. Never give back more than the share that was taken, so energy can not grow.
-					float approach = b3MaxFloat( -row->mass * speed, 0.0f );
+					float approach = b3MaxFloat( -w->mass[lane] * speed, 0.0f );
 					row->type = b3_avbdBox;
-					row->bias = restitution * cp->relativeVelocity;
+					w->bias[lane] = restitution * cp->relativeVelocity;
 					row->lower = 0.0f;
 					row->upper = FLT_MAX;
 					row->cap = restitution * ( compression + approach ) + approach;
@@ -2661,13 +3406,14 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 			else if ( row->soft || row->type != b3_avbdBox || row->lower != -FLT_MAX || row->upper != FLT_MAX )
 			{
 				// Friction, springs, motors and limits sit this out
-				row->penalty = 0.0f;
+				w->penalty[lane] = 0.0f;
 			}
 			else
 			{
-				row->bias = -speed;
+				w->bias[lane] = -speed;
 			}
 		}
+		b3PackLimits( constraint, rows, wides );
 	}
 
 	if ( armed == false )
@@ -2675,8 +3421,8 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 		return;
 	}
 
-	// Solve without the caps, then pin whatever went over its cap and let the rest adjust. Clamping inside the solve would
-	// flip between bouncing fully and not at all.
+	// Solve without the caps, then pin whatever went over its cap and let the rest adjust. Clamping inside the solve
+	// would flip between bouncing fully and not at all.
 	for ( int pass = 0; pass <= context->world->restitutionIterations; ++pass )
 	{
 		b3AvbdIterate( solver, context, 1, b3_avbdRestitutionPass );
@@ -2686,10 +3432,11 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 			b3AvbdRow* rows = solver->rows + constraint->rowStart;
 			for ( int j = 0; j < constraint->rowCount; ++j )
 			{
-				if ( rows[j].cap > 0.0f && rows[j].impulse > rows[j].cap )
+				b3AvbdWide* w = solver->wides + constraint->wideStart + ( j >> 2 );
+				if ( rows[j].cap > 0.0f && w->impulse[j & 3] > rows[j].cap )
 				{
-					rows[j].lower = rows[j].upper = rows[j].lambda = rows[j].cap;
-					rows[j].penalty = 0.0f;
+					w->lower[j & 3] = w->upper[j & 3] = w->lambda[j & 3] = rows[j].cap;
+					w->penalty[j & 3] = 0.0f;
 				}
 			}
 		}
@@ -2699,11 +3446,10 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 	for ( int i = 0; i < solver->constraintCount; ++i )
 	{
 		const b3AvbdConstraint* constraint = solver->constraints + i;
-		const b3AvbdRow* rows = solver->rows + constraint->rowStart;
 		b3ManifoldConstraint* m = constraint->manifold;
 		for ( int j = 0; m != NULL && j < m->pointCount; ++j )
 		{
-			float impulse = rows[j].impulse;
+			float impulse = solver->wides[constraint->wideStart + ( j >> 2 )].impulse[j & 3];
 			m->points[j].normalImpulse += impulse;
 			m->points[j].totalNormalImpulse += impulse;
 			m->points[j].restitutionImpulse += impulse;

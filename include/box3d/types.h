@@ -163,6 +163,13 @@ typedef void b3SubStepFcn( float h, void* context );
 /// @ingroup world
 typedef bool b3OverlapResultFcn( b3ShapeId shapeId, void* context );
 
+/// Prototype callback asked before a shape is tested in a query. This is much cheaper than testing the
+/// shape and ignoring the result.
+/// @return false to leave the shape out of the query
+/// @see b3World_CastShapeAll
+/// @ingroup world
+typedef bool b3QueryAcceptFcn( b3ShapeId shapeId, void* context );
+
 /// Prototype callback for ray casts.
 /// Called for each shape found in the query. You control how the ray cast
 /// proceeds by returning a float:

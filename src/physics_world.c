@@ -3726,6 +3726,7 @@ b3RayResult b3World_CastRayClosest( b3WorldId worldId, b3Pos origin, b3Vec3 tran
 typedef struct WorldShapeCastContext
 {
 	b3World* world;
+	b3QueryAcceptFcn* acceptFcn;
 	b3CastResultFcn* fcn;
 	b3QueryFilter filter;
 	float fraction;
@@ -3808,6 +3809,12 @@ static float b3ShapeCastAllCallback( const b3BoxCastInput* input, int proxyId, u
 		return input->maxFraction;
 	}
 
+	b3ShapeId id = { shapeId + 1, world->worldId, shape->generation };
+	if ( worldContext->acceptFcn != NULL && worldContext->acceptFcn( id, worldContext->userContext ) == false )
+	{
+		return input->maxFraction;
+	}
+
 	b3ShapeCastInput localInput = worldContext->input;
 	localInput.maxFraction = input->maxFraction;
 
@@ -3848,7 +3855,6 @@ static float b3ShapeCastAllCallback( const b3BoxCastInput* input, int proxyId, u
 
 	for ( int i = 0; i < count; ++i )
 	{
-		b3ShapeId id = { shapeId + 1, world->worldId, shape->generation };
 		int materialIndex = b3ClampInt( outputs[i].materialIndex, 0, shape->materialCount - 1 );
 		uint64_t userMaterialId = b3GetShapeMaterials( shape )[materialIndex].userMaterialId;
 
@@ -3874,7 +3880,7 @@ static float b3ShapeCastAllCallback( const b3BoxCastInput* input, int proxyId, u
  * The callback's return value is ignored: there is no sweep to shorten.
  */
 b3TreeStats b3World_CastShapeAll( b3WorldId worldId, b3Pos origin, const b3ShapeProxy* proxy, b3Vec3 translation,
-								  b3QueryFilter filter, b3CastResultFcn* fcn, void* context )
+								  b3QueryFilter filter, b3QueryAcceptFcn* acceptFcn, b3CastResultFcn* fcn, void* context )
 {
 	b3TreeStats treeStats = { 0 };
 
@@ -3889,6 +3895,7 @@ b3TreeStats b3World_CastShapeAll( b3WorldId worldId, b3Pos origin, const b3Shape
 
 	WorldShapeCastContext worldContext = { 0 };
 	worldContext.world = world;
+	worldContext.acceptFcn = acceptFcn;
 	worldContext.fcn = fcn;
 	worldContext.filter = filter;
 	worldContext.fraction = 1.0f;

@@ -141,8 +141,9 @@ B3_API b3TreeStats b3World_CastShape( b3WorldId worldId, b3Pos origin, const b3S
 ///
 /// A wheel resting across a crease touches two facets of one mesh shape, and the
 /// ordinary cast can only ever report the nearest.
+/// @param acceptFcn asked before a shape is cast against, may be NULL. Both callbacks get the context.
 B3_API b3TreeStats b3World_CastShapeAll( b3WorldId worldId, b3Pos origin, const b3ShapeProxy* proxy,
-										 b3Vec3 translation, b3QueryFilter filter, b3CastResultFcn* fcn,
+										 b3Vec3 translation, b3QueryFilter filter, b3QueryAcceptFcn* acceptFcn, b3CastResultFcn* fcn,
 										 void* context );
 
 /// Overlap test for all shapes that *potentially* overlap the provided AABB. This only considers static bodies,
