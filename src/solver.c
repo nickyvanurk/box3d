@@ -1126,6 +1126,8 @@ static b3SolverStage* b3InitColorStages( b3SolverStage* stage, b3SolverStageType
 	return stage;
 }
 
+static void b3ExecuteAvbdBlock( b3StepContext* context, int blockIndex );
+
 static void b3ExecuteBlock( b3SolverStage* stage, b3StepContext* context, b3SolverBlock block, int workerIndex )
 {
 	b3SolverStageType stageType = stage->type;
@@ -1213,6 +1215,10 @@ static void b3ExecuteBlock( b3SolverStage* stage, b3StepContext* context, b3Solv
 
 		case b3_stageStoreWideImpulses:
 			b3StoreImpulses_Convex( block, context, workerIndex );
+			break;
+
+		case b3_stageAvbd:
+			b3ExecuteAvbdBlock( context, block.startIndex );
 			break;
 
 		case b3_stageStoreImpulses:
@@ -1315,24 +1321,75 @@ static void b3ExecuteMainStage( b3SolverStage* stage, b3StepContext* context, ui
 
 // Parallel solver task
 // The AVBD solver replaces every stage between integrating velocities and storing impulses
+typedef enum b3AvbdPhase
+{
+	b3_avbdIntegrateVelocities,
+	b3_avbdSolve,
+	b3_avbdIntegratePositions,
+	b3_avbdRelax,
+} b3AvbdPhase;
+
+// Body phases split the bodies evenly over the blocks; solve and relax run one part per block.
+static void b3ExecuteAvbdBlock( b3StepContext* context, int blockIndex )
+{
+	b3AvbdSolver* solver = context->avbd;
+	int blockCount = context->stages[context->avbdStageIndex].blockCount;
+	int bodyCount = context->awakeBodyCount;
+	int startIndex = (int)( (int64_t)bodyCount * blockIndex / blockCount );
+	int endIndex = (int)( (int64_t)bodyCount * ( blockIndex + 1 ) / blockCount );
+
+	switch ( (b3AvbdPhase)context->avbdPhase )
+	{
+		case b3_avbdIntegrateVelocities:
+			b3AvbdBeginSubstep( solver, context, startIndex, endIndex );
+			for ( int j = startIndex; j < endIndex; j += UINT16_MAX )
+			{
+				b3SolverBlock block = { .startIndex = j, .count = (uint16_t)b3MinInt( endIndex - j, UINT16_MAX ) };
+				b3IntegrateVelocitiesTask( block, context );
+			}
+			break;
+
+		case b3_avbdSolve:
+			b3AvbdSolvePart( solver, context, blockIndex );
+			break;
+
+		case b3_avbdIntegratePositions:
+			for ( int j = startIndex; j < endIndex; j += UINT16_MAX )
+			{
+				b3SolverBlock block = { .startIndex = j, .count = (uint16_t)b3MinInt( endIndex - j, UINT16_MAX ) };
+				b3IntegratePositionsTask( block, context );
+			}
+			break;
+
+		case b3_avbdRelax:
+			b3AvbdRelaxPart( solver, context, blockIndex );
+			break;
+	}
+}
+
+static void b3RunAvbdPhase( b3StepContext* context, b3AvbdPhase phase, int* syncIndex )
+{
+	context->avbdPhase = phase;
+	uint32_t syncBits = ( (uint32_t)*syncIndex << 16 ) | (uint32_t)context->avbdStageIndex;
+	b3ExecuteMainStage( context->stages + context->avbdStageIndex, context, syncBits );
+	*syncIndex += 1;
+}
+
+// The parts share nothing, so each phase is one parallel-for and a thread count never changes a result
 static void b3SolveStepAvbd( b3StepContext* context )
 {
 	b3Profile* profile = &context->world->profile;
 	b3AvbdSolver* solver = context->avbd;
-	int bodyCount = context->awakeBodyCount;
 	uint64_t ticks = b3GetTicks();
 
 	b3AvbdPrepare( solver, context );
+	context->stages[context->avbdStageIndex].blockCount = b3AvbdGetPartCount( solver );
+	int syncIndex = 1;
 	profile->prepareConstraints += b3GetMillisecondsAndReset( &ticks );
 
 	for ( int i = 0; i < context->subStepCount; ++i )
 	{
-		b3AvbdBeginSubstep( solver, context );
-		for ( int j = 0; j < bodyCount; j += UINT16_MAX )
-		{
-			b3SolverBlock block = { .startIndex = j, .count = (uint16_t)b3MinInt( bodyCount - j, UINT16_MAX ) };
-			b3IntegrateVelocitiesTask( block, context );
-		}
+		b3RunAvbdPhase( context, b3_avbdIntegrateVelocities, &syncIndex );
 		context->saveHitVelocities = false;
 		profile->integrateVelocities += b3GetMillisecondsAndReset( &ticks );
 
@@ -1342,17 +1399,14 @@ static void b3SolveStepAvbd( b3StepContext* context )
 			context->world->subStepFcn( context->h, context->world->subStepContext );
 		}
 
-		b3AvbdSolve( solver, context );
+		b3RunAvbdPhase( context, b3_avbdSolve, &syncIndex );
+		b3AvbdCheckJointThresholds( solver, context );
 		profile->solveImpulses += b3GetMillisecondsAndReset( &ticks );
 
-		for ( int j = 0; j < bodyCount; j += UINT16_MAX )
-		{
-			b3SolverBlock block = { .startIndex = j, .count = (uint16_t)b3MinInt( bodyCount - j, UINT16_MAX ) };
-			b3IntegratePositionsTask( block, context );
-		}
+		b3RunAvbdPhase( context, b3_avbdIntegratePositions, &syncIndex );
 		profile->integratePositions += b3GetMillisecondsAndReset( &ticks );
 
-		b3AvbdRelax( solver, context );
+		b3RunAvbdPhase( context, b3_avbdRelax, &syncIndex );
 		profile->relaxImpulses += b3GetMillisecondsAndReset( &ticks );
 	}
 
@@ -1991,6 +2045,8 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 		stageCount += 1;
 		// b3_stageStoreImpulses
 		stageCount += 1;
+		// b3_stageAvbd
+		stageCount += 1;
 
 		b3SolverStage* stages = b3StackAlloc( &world->stack, stageCount * sizeof( b3SolverStage ), "stages" );
 		b3SyncBlock* bodyBlocks = b3StackAlloc( &world->stack, bodyDim.count * sizeof( b3SyncBlock ), "body blocks" );
@@ -1999,6 +2055,12 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 		b3SyncBlock* meshBlocks = b3StackAlloc( &world->stack, meshPrepareDim.count * sizeof( b3SyncBlock ), "mesh blocks" );
 		b3SyncBlock* jointBlocks = b3StackAlloc( &world->stack, jointPrepareDim.count * sizeof( b3SyncBlock ), "joint blocks" );
 		b3SyncBlock* graphBlocks = b3StackAlloc( &world->stack, graphBlockCount * sizeof( b3SyncBlock ), "graph blocks" );
+		b3SyncBlock* avbdBlocks = b3StackAlloc( &world->stack, maxBlockCount * sizeof( b3SyncBlock ), "avbd blocks" );
+		for ( int i = 0; i < maxBlockCount; ++i )
+		{
+			avbdBlocks[i].block = (b3SolverBlock){ .startIndex = i, .count = 1, .blockType = b3_bodyBlock, .colorIndex = UINT8_MAX };
+			b3AtomicStoreInt( &avbdBlocks[i].syncIndex, 0 );
+		}
 
 		// Prepare body blocks
 		b3InitBlocks( bodyBlocks, bodyDim, awakeBodyCount, b3_bodyBlock, UINT8_MAX );
@@ -2049,6 +2111,9 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 								   activeColorIndices );
 		stage = b3InitStage( stage, b3_stageStoreWideImpulses, convexBlocks, convexPrepareDim.count, UINT8_MAX );
 		stage = b3InitStage( stage, b3_stageStoreImpulses, meshBlocks, meshPrepareDim.count, UINT8_MAX );
+		// The block count is the part count, known once the AVBD solver has prepared
+		stepContext->avbdStageIndex = (int)( stage - stages );
+		stage = b3InitStage( stage, b3_stageAvbd, avbdBlocks, 0, UINT8_MAX );
 
 		B3_ASSERT( (int)( stage - stages ) == stageCount );
 
@@ -2064,6 +2129,7 @@ bool b3BeginSolve( b3World* world, b3StepContext* stepContext )
 		stepContext->meshBlocks = meshBlocks;
 		stepContext->jointBlocks = jointBlocks;
 		stepContext->graphBlocks = graphBlocks;
+		stepContext->avbdBlocks = avbdBlocks;
 		stepContext->wideConstraints = wideConstraints;
 		stepContext->wideContactCount = wideContactCount;
 		stepContext->wideMeshConstraints = wideMeshConstraints;
@@ -2152,6 +2218,7 @@ void b3BeginBullets( b3World* world, b3StepContext* stepContext )
 		stepContext->avbd = NULL;
 	}
 
+	b3StackFree( &world->stack, stepContext->avbdBlocks );
 	b3StackFree( &world->stack, stepContext->graphBlocks );
 	b3StackFree( &world->stack, stepContext->jointBlocks );
 	b3StackFree( &world->stack, stepContext->meshBlocks );

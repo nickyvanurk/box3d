@@ -50,7 +50,21 @@ typedef struct b3Scheduler
 
 	b3Semaphore* taskSemaphore;
 	b3AtomicInt shutdown;
+
+	// Workers asleep on the semaphore, or about to be. An enqueue wakes one only
+	// when there is one: a worker that is spinning finds the task by itself.
+	b3AtomicInt sleepers;
 } b3Scheduler;
+
+// How long a worker that ran out of tasks keeps looking before it sleeps.
+//
+// A step is many short phases (the solver's stages, collide, finalize) with
+// serial work between them, and a sleeping worker costs a wake per task: on a
+// pthreads build in a browser or Node, a futex wake of a Web Worker is tens of
+// microseconds, longer than a whole phase of a small world. Spinning through
+// the gaps of one step and sleeping between steps is what mechacraft's job
+// system does (`kSpinsBeforeSleep`, core/jobs/job_system.cpp).
+#define B3_SCHEDULER_SPINS 4096
 
 // Try to claim and execute one pending task.
 // Returns true if work was performed, false otherwise.
@@ -85,19 +99,35 @@ static void b3SchedulerWorkerMain( void* context )
 	b3SchedulerWorkerContext* workerContext = context;
 	b3Scheduler* scheduler = workerContext->scheduler;
 
-	while ( true )
+	while ( b3AtomicLoadInt( &scheduler->shutdown ) == 0 )
 	{
-		b3WaitSemaphore( scheduler->taskSemaphore );
-
-		if ( b3AtomicLoadInt( &scheduler->shutdown ) != 0 )
+		// Claim and execute all available work, then keep looking for a while.
+		bool found = false;
+		for ( int spin = 0; spin < B3_SCHEDULER_SPINS; ++spin )
 		{
-			break;
+			if ( b3SchedulerExecuteOne( scheduler ) )
+			{
+				found = true;
+				spin = -1;
+				continue;
+			}
 		}
 
-		// Claim and execute all available work
-		while ( b3SchedulerExecuteOne( scheduler ) )
+		if ( found )
 		{
+			continue;
 		}
+
+		// Counted as asleep before the last look, so an enqueue that lands
+		// between the look and the wait still signals. A signal that finds this
+		// worker awake leaves one spurious wake, which only spins and sleeps again.
+		b3AtomicFetchAddInt( &scheduler->sleepers, 1 );
+		if ( b3SchedulerExecuteOne( scheduler ) == false && b3AtomicLoadInt( &scheduler->shutdown ) == 0 )
+		{
+			b3WaitSemaphore( scheduler->taskSemaphore );
+		}
+
+		b3AtomicFetchAddInt( &scheduler->sleepers, -1 );
 	}
 }
 
@@ -114,6 +144,7 @@ b3Scheduler* b3CreateScheduler( int workerCount )
 	scheduler->taskSemaphore = b3CreateSemaphore( 0 );
 	b3AtomicStoreInt( &scheduler->shutdown, 0 );
 	b3AtomicStoreInt( &scheduler->nextSlot, 0 );
+	b3AtomicStoreInt( &scheduler->sleepers, 0 );
 
 	// Background threads use indices 1..workerCount-1.
 	// Main thread uses index 0.
@@ -170,8 +201,12 @@ void* b3SchedulerEnqueueTask( b3TaskCallback* task, void* taskContext, void* use
 	// Memory fence: status must be published after callback and context are written
 	b3AtomicStoreInt( &schedulerTask->status, b3_schedulerPending );
 
-	// One wake per enqueue is enough: at most one worker picks up each task.
-	b3SignalSemaphore( scheduler->taskSemaphore );
+	// One wake per enqueue is enough, and none while every worker is awake:
+	// at most one worker picks up each task, and a spinning one finds it.
+	if ( b3AtomicLoadInt( &scheduler->sleepers ) > 0 )
+	{
+		b3SignalSemaphore( scheduler->taskSemaphore );
+	}
 
 	return schedulerTask;
 }

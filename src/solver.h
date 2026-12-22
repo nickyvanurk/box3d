@@ -110,6 +110,9 @@ typedef enum b3SolverStageType
 	b3_stageRestitution,
 	b3_stageStoreWideImpulses,
 	b3_stageStoreImpulses,
+
+	// One block per AVBD part or body slice, doing the phase in b3StepContext::avbdPhase
+	b3_stageAvbd,
 } b3SolverStageType;
 
 typedef enum b3SolverBlockType
@@ -316,6 +319,12 @@ typedef struct b3StepContext
 
 	// Set when the world uses the AVBD solver
 	struct b3AvbdSolver* avbd;
+
+	// The AVBD solver's one stage, last in stages, and what its blocks do next. The orchestrator writes the phase
+	// before it publishes the stage's sync bits.
+	int avbdStageIndex;
+	b3SyncBlock* avbdBlocks;
+	int avbdPhase;
 
 	b3SolverStage* stages;
 	int stageCount;

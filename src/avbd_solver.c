@@ -40,6 +40,7 @@
 
 #include <float.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define B3_AVBD_MAX_JOINT_ROWS 16
@@ -306,6 +307,17 @@ typedef struct b3GroupFactor
 	bool* dirty;
 } b3GroupFactor;
 
+typedef struct b3AvbdPart
+{
+	int bodyStart, bodyCount;
+	int constraintStart, constraintCount;
+	int groupStart, groupCount;
+	int guestStart, guestCount;
+
+	// Where the part lays out the rows of its joints, with room for as many as they can have
+	int jointRowStart, jointWideStart;
+} b3AvbdPart;
+
 struct b3AvbdSolver
 {
 	void* memory;
@@ -328,7 +340,7 @@ struct b3AvbdSolver
 	b3AvbdRow* rows;
 	b3AvbdWide* wides;
 
-	// The rows of joints follow those of contacts, and are laid out again every substep
+	// The rows of joints follow those of contacts. Each part lays out its own again every substep.
 	int jointRowStart;
 	int jointWideStart;
 
@@ -350,6 +362,19 @@ struct b3AvbdSolver
 
 	// Body centers relative to the group center
 	b3Vec3* arms;
+
+	// Parts, for solving on several threads. A part is a union of islands: bodies tied by constraints or guest joints
+	// share one, and nothing a part reads or writes is written by another, so the parts can be solved in any order or
+	// at once and every body sees the same numbers it would in one serial pass. Their lists keep index order, which is
+	// the serial order within each island. One part holds everything when there is one worker.
+	b3AvbdPart* parts;
+	int partCount;
+	int* partBodies;
+	int* partConstraints;
+	int* partGroups;
+	int* partGuests;
+	void* partMemory;
+	int partByteCount;
 };
 
 static bool b3IsZeroMatrix( b3Matrix3 m )
@@ -1824,6 +1849,192 @@ static void b3PackRows( b3AvbdSolver* solver, b3AvbdConstraint* constraint )
 	constraint->rotates[1] = constraint->indexB != B3_NULL_INDEX && solver->bodies[constraint->indexB].rotates;
 }
 
+static int b3CompareIslandKeys( const void* a, const void* b )
+{
+	uint64_t x = *(const uint64_t*)a;
+	uint64_t y = *(const uint64_t*)b;
+	return x < y ? 1 : ( x > y ? -1 : 0 );
+}
+
+// The free side's island, or none when neither side moves
+static int b3FindIsland( b3AvbdSolver* solver, int* parents, int indexA, int indexB )
+{
+	if ( b3IsFree( solver, indexA ) )
+	{
+		return b3FindRoot( parents, indexA );
+	}
+	return b3IsFree( solver, indexB ) ? b3FindRoot( parents, indexB ) : B3_NULL_INDEX;
+}
+
+// Islands by union-find, then the heaviest first onto the lightest part. One part needs no islands.
+static void b3BuildParts( b3AvbdSolver* solver, int maxParts )
+{
+	int n = solver->bodyCount;
+	int scratchBytes = b3MaxInt( 1, n ) * (int)( 3 * sizeof( int ) + sizeof( uint64_t ) );
+	char* scratch = b3Alloc( scratchBytes );
+	uint64_t* keys = (uint64_t*)scratch;
+	int* parents = (int*)( keys + n );
+	int* weights = parents + n;
+	int* partOf = weights + n;
+
+	for ( int i = 0; i < n; ++i )
+	{
+		parents[i] = i;
+		weights[i] = 0;
+		partOf[i] = 0;
+	}
+	for ( int i = 0; i < solver->constraintCount && maxParts > 1; ++i )
+	{
+		const b3AvbdConstraint* constraint = solver->constraints + i;
+		if ( b3IsFree( solver, constraint->indexA ) && b3IsFree( solver, constraint->indexB ) )
+		{
+			int rootA = b3FindRoot( parents, constraint->indexA );
+			int rootB = b3FindRoot( parents, constraint->indexB );
+			parents[b3MaxInt( rootA, rootB )] = b3MinInt( rootA, rootB );
+		}
+	}
+	for ( int i = 0; i < solver->guestCount && maxParts > 1; ++i )
+	{
+		int indexA, indexB;
+		b3GetJointBodies( solver->guestJoints[i], &indexA, &indexB );
+		if ( b3IsFree( solver, indexA ) && b3IsFree( solver, indexB ) )
+		{
+			int rootA = b3FindRoot( parents, indexA );
+			int rootB = b3FindRoot( parents, indexB );
+			parents[b3MaxInt( rootA, rootB )] = b3MinInt( rootA, rootB );
+		}
+	}
+
+	for ( int i = 0; i < n && maxParts > 1; ++i )
+	{
+		weights[b3FindRoot( parents, i )] += 1 + solver->bodies[i].refCount;
+	}
+	int islandCount = 0;
+	for ( int i = 0; i < n && maxParts > 1; ++i )
+	{
+		if ( parents[i] == i )
+		{
+			keys[islandCount++] = ( (uint64_t)weights[i] << 32 ) | (uint32_t)i;
+		}
+	}
+	qsort( keys, islandCount, sizeof( uint64_t ), b3CompareIslandKeys );
+
+	int partCount = b3MaxInt( 1, b3MinInt( maxParts, islandCount ) );
+	int64_t loads[4 * B3_MAX_WORKERS] = { 0 };
+	B3_ASSERT( partCount <= 4 * B3_MAX_WORKERS );
+	for ( int i = 0; i < islandCount; ++i )
+	{
+		int lightest = 0;
+		for ( int p = 1; p < partCount; ++p )
+		{
+			lightest = loads[p] < loads[lightest] ? p : lightest;
+		}
+		partOf[(uint32_t)keys[i]] = lightest;
+		loads[lightest] += (int64_t)( keys[i] >> 32 );
+	}
+
+	int itemCount = n + solver->constraintCount + solver->groupCount + solver->guestCount;
+	solver->partByteCount = partCount * (int)sizeof( b3AvbdPart ) + b3MaxInt( 1, itemCount ) * (int)sizeof( int );
+	solver->partMemory = b3Alloc( solver->partByteCount );
+	solver->parts = (b3AvbdPart*)solver->partMemory;
+	solver->partCount = partCount;
+	solver->partBodies = (int*)( solver->parts + partCount );
+	solver->partConstraints = solver->partBodies + n;
+	solver->partGroups = solver->partConstraints + solver->constraintCount;
+	solver->partGuests = solver->partGroups + solver->groupCount;
+	b3AvbdPart* parts = solver->parts;
+	for ( int p = 0; p < partCount; ++p )
+	{
+		parts[p] = (b3AvbdPart){ 0 };
+	}
+
+	// Count, then place in index order. What touches no free body goes to the first part.
+	for ( int pass = 0; pass < 2; ++pass )
+	{
+		for ( int i = 0; i < n; ++i )
+		{
+			b3AvbdPart* part = parts + partOf[b3FindRoot( parents, i )];
+			if ( pass == 1 )
+			{
+				solver->partBodies[part->bodyStart + part->bodyCount] = i;
+			}
+			part->bodyCount += 1;
+		}
+		for ( int i = 0; i < solver->constraintCount; ++i )
+		{
+			const b3AvbdConstraint* constraint = solver->constraints + i;
+			int island = b3FindIsland( solver, parents, constraint->indexA, constraint->indexB );
+			b3AvbdPart* part = parts + ( island == B3_NULL_INDEX ? 0 : partOf[island] );
+			if ( pass == 1 )
+			{
+				solver->partConstraints[part->constraintStart + part->constraintCount] = i;
+			}
+			part->constraintCount += 1;
+		}
+		for ( int i = 0; i < solver->groupCount; ++i )
+		{
+			int first = solver->groupBodies[solver->groups[i].bodyStart];
+			b3AvbdPart* part = parts + partOf[b3FindRoot( parents, first )];
+			if ( pass == 1 )
+			{
+				solver->partGroups[part->groupStart + part->groupCount] = i;
+			}
+			part->groupCount += 1;
+		}
+		for ( int i = 0; i < solver->guestCount; ++i )
+		{
+			int indexA, indexB;
+			b3GetJointBodies( solver->guestJoints[i], &indexA, &indexB );
+			int island = b3FindIsland( solver, parents, indexA, indexB );
+			b3AvbdPart* part = parts + ( island == B3_NULL_INDEX ? 0 : partOf[island] );
+			if ( pass == 1 )
+			{
+				solver->partGuests[part->guestStart + part->guestCount] = i;
+			}
+			part->guestCount += 1;
+		}
+
+		if ( pass == 0 )
+		{
+			int bodyStart = 0, constraintStart = 0, groupStart = 0, guestStart = 0;
+			for ( int p = 0; p < partCount; ++p )
+			{
+				parts[p].bodyStart = bodyStart;
+				parts[p].constraintStart = constraintStart;
+				parts[p].groupStart = groupStart;
+				parts[p].guestStart = guestStart;
+				bodyStart += parts[p].bodyCount;
+				constraintStart += parts[p].constraintCount;
+				groupStart += parts[p].groupCount;
+				guestStart += parts[p].guestCount;
+				parts[p].bodyCount = parts[p].constraintCount = parts[p].groupCount = parts[p].guestCount = 0;
+			}
+		}
+	}
+
+	// Joints are the first constraints, so each part's come first in its list
+	int jointRowStart = solver->jointRowStart;
+	int jointWideStart = solver->jointWideStart;
+	for ( int p = 0; p < partCount; ++p )
+	{
+		parts[p].jointRowStart = jointRowStart;
+		parts[p].jointWideStart = jointWideStart;
+		const int* constraints = solver->partConstraints + parts[p].constraintStart;
+		for ( int i = 0; i < parts[p].constraintCount && constraints[i] < solver->jointCount; ++i )
+		{
+			jointRowStart += B3_AVBD_MAX_JOINT_ROWS;
+			jointWideStart += B3_AVBD_WIDE_COUNT( B3_AVBD_MAX_JOINT_ROWS );
+		}
+	}
+
+	b3Free( scratch, scratchBytes );
+}
+
+int b3AvbdGetPartCount( const b3AvbdSolver* solver )
+{
+	return solver->partCount;
+}
+
 void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 {
 	b3PrepareContactConstraints( context, solver->contacts, solver->manifolds, solver->specs, solver->contactCount );
@@ -1939,6 +2150,8 @@ void b3AvbdPrepare( b3AvbdSolver* solver, b3StepContext* context )
 	{
 		b3PackRows( solver, solver->constraints + i );
 	}
+
+	b3BuildParts( solver, context->workerCount > 1 ? 4 * context->workerCount : 1 );
 }
 
 // dot( j, v ) for four rows, given three arrays of four in a row
@@ -2610,31 +2823,28 @@ static void b3SolveBody( b3AvbdSolver* solver, b3BodyState* states, int bodyInde
 	}
 }
 
-static void b3UpdateGroupArms( b3AvbdSolver* solver, b3StepContext* context )
+static void b3UpdateGroupArms( b3AvbdSolver* solver, b3StepContext* context, int groupIndex )
 {
-	for ( int i = 0; i < solver->groupCount; ++i )
+	b3AvbdGroup* group = solver->groups + groupIndex;
+	const int* indices = solver->groupBodies + group->bodyStart;
+	b3Pos origin = context->sims[indices[0]].center;
+	b3Vec3 center = b3Vec3_zero;
+	float mass = 0.0f;
+	for ( int j = 0; j < group->bodyCount; ++j )
 	{
-		b3AvbdGroup* group = solver->groups + i;
-		const int* indices = solver->groupBodies + group->bodyStart;
-		b3Pos origin = context->sims[indices[0]].center;
-		b3Vec3 center = b3Vec3_zero;
-		float mass = 0.0f;
-		for ( int j = 0; j < group->bodyCount; ++j )
-		{
-			int index = indices[j];
-			b3Vec3 arm = b3Add( b3SubPos( context->sims[index].center, origin ), context->states[index].deltaPosition );
-			solver->arms[index] = arm;
-			center = b3MulAdd( center, solver->bodies[index].mass, arm );
-			mass += solver->bodies[index].mass;
-		}
-		center = b3MulSV( 1.0f / mass, center );
-		for ( int j = 0; j < group->bodyCount; ++j )
-		{
-			solver->arms[indices[j]] = b3Sub( solver->arms[indices[j]], center );
-		}
-		group->center = center;
-		group->mass = mass;
+		int index = indices[j];
+		b3Vec3 arm = b3Add( b3SubPos( context->sims[index].center, origin ), context->states[index].deltaPosition );
+		solver->arms[index] = arm;
+		center = b3MulAdd( center, solver->bodies[index].mass, arm );
+		mass += solver->bodies[index].mass;
 	}
+	center = b3MulSV( 1.0f / mass, center );
+	for ( int j = 0; j < group->bodyCount; ++j )
+	{
+		solver->arms[indices[j]] = b3Sub( solver->arms[indices[j]], center );
+	}
+	group->center = center;
+	group->mass = mass;
 }
 
 // Move a whole jointed group as one rigid body. Its joints do not feel it, so only outside forces matter.
@@ -3026,20 +3236,23 @@ static void b3SolveGroupFactor( b3AvbdSolver* solver, b3BodyState* states, const
 	}
 }
 
-static void b3UpdateMultipliers( b3AvbdSolver* solver, b3BodyState* states )
+static void b3UpdateMultipliers( b3AvbdSolver* solver, b3BodyState* states, const b3AvbdPart* part )
 {
-	for ( int i = 0; i < solver->constraintCount; ++i )
+	const int* indices = solver->partConstraints + part->constraintStart;
+	for ( int i = 0; i < part->constraintCount; ++i )
 	{
-		b3UpdateMultiplier( solver, states, solver->constraints + i );
+		b3UpdateMultiplier( solver, states, solver->constraints + indices[i] );
 	}
 }
 
 // Guest joints act on the velocity directly. What they add is an external impulse to the block solve.
-static void b3RunGuestJoints( b3AvbdSolver* solver, b3StepContext* context, bool warmStart, bool useBias )
+static void b3RunGuestJoints( b3AvbdSolver* solver, b3StepContext* context, const b3AvbdPart* part, bool warmStart,
+							  bool useBias )
 {
-	for ( int i = 0; i < solver->guestCount; ++i )
+	const int* guests = solver->partGuests + part->guestStart;
+	for ( int i = 0; i < part->guestCount; ++i )
 	{
-		b3JointSim* joint = solver->guestJoints[i];
+		b3JointSim* joint = solver->guestJoints[guests[i]];
 		int indices[2];
 		b3GetJointBodies( joint, indices + 0, indices + 1 );
 		b3Vec3 v[2] = { 0 }, w[2] = { 0 };
@@ -3076,11 +3289,13 @@ static void b3RunGuestJoints( b3AvbdSolver* solver, b3StepContext* context, bool
 
 // First guess. The target for a falling body, the old velocity for one whose impulses already hold it up, so that
 // something at rest starts on the answer and stays there.
-static void b3GuessVelocities( b3AvbdSolver* solver, b3StepContext* context )
+static void b3GuessVelocities( b3AvbdSolver* solver, b3StepContext* context, const b3AvbdPart* part )
 {
 	b3BodyState* states = context->states;
-	for ( int i = 0; i < solver->bodyCount; ++i )
+	const int* indices = solver->partBodies + part->bodyStart;
+	for ( int k = 0; k < part->bodyCount; ++k )
 	{
+		int i = indices[k];
 		const b3AvbdBody* body = solver->bodies + i;
 		if ( body->refCount == 0 )
 		{
@@ -3102,16 +3317,16 @@ static void b3GuessVelocities( b3AvbdSolver* solver, b3StepContext* context )
 			int side = refs[j] & 1;
 			const b3AvbdConstraint* constraint = solver->constraints + ( refs[j] >> 1 );
 			const b3AvbdWide* wides = solver->wides + constraint->wideStart;
-			for ( int k = 0; k < constraint->rowCount; k += 4 )
+			for ( int r = 0; r < constraint->rowCount; r += 4 )
 			{
-				const b3AvbdWide* w = wides + ( k >> 2 );
+				const b3AvbdWide* w = wides + ( r >> 2 );
 				const float* angular = side == 0 ? w->angularAX : w->angularBX;
 				b3FloatW4 rate =
 					b3AddW4( b3DotRowsW4( w->axisX, b3SplatW4( dv.x ), b3SplatW4( dv.y ), b3SplatW4( dv.z ) ),
 							 b3DotRowsW4( angular, b3SplatW4( dw.x ), b3SplatW4( dw.y ), b3SplatW4( dw.z ) ) );
 				float rowWork[4];
 				b3StoreW4( rowWork, b3MulW4( b3LoadW4( w->impulse ), rate ) );
-				int count = b3MinInt( 4, constraint->rowCount - k );
+				int count = b3MinInt( 4, constraint->rowCount - r );
 				for ( int m = 0; m < count; ++m )
 				{
 					work += side == 0 ? rowWork[m] : -rowWork[m];
@@ -3132,25 +3347,29 @@ typedef enum b3AvbdPass
 	b3_avbdRestitutionPass,
 } b3AvbdPass;
 
-static void b3AvbdIterate( b3AvbdSolver* solver, b3StepContext* context, int iterations, b3AvbdPass pass )
+static void b3AvbdIterate( b3AvbdSolver* solver, b3StepContext* context, const b3AvbdPart* part, int iterations,
+						   b3AvbdPass pass )
 {
 	bool useBias = pass == b3_avbdSolvePass;
+	const int* bodies = solver->partBodies + part->bodyStart;
+	const int* groups = solver->partGroups + part->groupStart;
 	for ( int iteration = 0; iteration < iterations; ++iteration )
 	{
 		if ( pass != b3_avbdRestitutionPass )
 		{
-			b3RunGuestJoints( solver, context, false, useBias );
-			for ( int i = 0; i < solver->constraintCount && solver->guestCount > 0; ++i )
+			b3RunGuestJoints( solver, context, part, false, useBias );
+			const int* constraints = solver->partConstraints + part->constraintStart;
+			for ( int i = 0; i < part->constraintCount && part->guestCount > 0; ++i )
 			{
-				solver->constraints[i].fresh = false;
+				solver->constraints[constraints[i]].fresh = false;
 			}
 		}
 
 		// Alternate direction so error travels both ways along a chain and no side of a machine is favored
 		bool reverse = ( iteration & 1 ) != ( useBias ? 0 : 1 );
-		for ( int i = 0; i < solver->bodyCount; ++i )
+		for ( int i = 0; i < part->bodyCount; ++i )
 		{
-			int index = reverse ? solver->bodyCount - 1 - i : i;
+			int index = bodies[reverse ? part->bodyCount - 1 - i : i];
 			int groupIndex = solver->bodies[index].group;
 			if ( groupIndex == B3_NULL_INDEX || solver->groups[groupIndex].factor == NULL )
 			{
@@ -3161,18 +3380,18 @@ static void b3AvbdIterate( b3AvbdSolver* solver, b3StepContext* context, int ite
 				b3SolveGroupFactor( solver, context->states, solver->groups + groupIndex );
 			}
 		}
-		for ( int i = 0; i < solver->groupCount; ++i )
+		for ( int i = 0; i < part->groupCount; ++i )
 		{
-			if ( solver->groups[i].factor == NULL )
+			if ( solver->groups[groups[i]].factor == NULL )
 			{
-				b3SolveGroup( solver, context->states, solver->groups + i );
+				b3SolveGroup( solver, context->states, solver->groups + groups[i] );
 			}
 		}
-		b3UpdateMultipliers( solver, context->states );
+		b3UpdateMultipliers( solver, context->states, part );
 	}
 }
 
-static void b3CheckJointThresholds( b3AvbdSolver* solver, b3StepContext* context )
+void b3AvbdCheckJointThresholds( b3AvbdSolver* solver, b3StepContext* context )
 {
 	b3BitSet* bits = &context->world->taskContexts.data[0].jointStateBitSet;
 	for ( int pass = 0; pass < 2; ++pass )
@@ -3196,11 +3415,12 @@ static void b3CheckJointThresholds( b3AvbdSolver* solver, b3StepContext* context
 	}
 }
 
-static void b3StoreRowImpulses( b3AvbdSolver* solver )
+static void b3StoreRowImpulses( b3AvbdSolver* solver, const b3AvbdPart* part )
 {
-	for ( int i = 0; i < solver->constraintCount; ++i )
+	const int* indices = solver->partConstraints + part->constraintStart;
+	for ( int i = 0; i < part->constraintCount; ++i )
 	{
-		const b3AvbdConstraint* constraint = solver->constraints + i;
+		const b3AvbdConstraint* constraint = solver->constraints + indices[i];
 		const b3AvbdRow* rows = solver->rows + constraint->rowStart;
 		for ( int j = 0; j < constraint->rowCount; ++j )
 		{
@@ -3209,40 +3429,45 @@ static void b3StoreRowImpulses( b3AvbdSolver* solver )
 	}
 }
 
-void b3AvbdBeginSubstep( b3AvbdSolver* solver, b3StepContext* context )
+void b3AvbdBeginSubstep( b3AvbdSolver* solver, b3StepContext* context, int startIndex, int endIndex )
 {
-	for ( int i = 0; i < solver->bodyCount; ++i )
+	for ( int i = startIndex; i < endIndex; ++i )
 	{
 		solver->bodies[i].linearStart = context->states[i].linearVelocity;
 		solver->bodies[i].angularStart = context->states[i].angularVelocity;
 	}
 }
 
+// A body that is not free may be shared with another part, and has no factor
 static void b3ForgetFactor( b3AvbdSolver* solver, int bodyIndex )
 {
-	if ( bodyIndex != B3_NULL_INDEX )
+	if ( b3IsFree( solver, bodyIndex ) )
 	{
 		solver->bodies[bodyIndex].factored = false;
 	}
 }
 
-void b3AvbdSolve( b3AvbdSolver* solver, b3StepContext* context )
+void b3AvbdSolvePart( b3AvbdSolver* solver, b3StepContext* context, int partIndex )
 {
+	const b3AvbdPart* part = solver->parts + partIndex;
 	b3BodyState* states = context->states;
 	b3BodyState dummyState = b3_identityBodyState;
 
-	for ( int i = 0; i < solver->bodyCount; ++i )
+	const int* bodies = solver->partBodies + part->bodyStart;
+	for ( int k = 0; k < part->bodyCount; ++k )
 	{
+		int i = bodies[k];
 		solver->bodies[i].linearTarget = states[i].linearVelocity;
 		solver->bodies[i].angularTarget = states[i].angularVelocity;
 	}
 
 	float contactSpeed = context->world->contactSpeed;
-	int rowStart = solver->jointRowStart;
-	int wideStart = solver->jointWideStart;
-	for ( int i = 0; i < solver->constraintCount; ++i )
+	int rowStart = part->jointRowStart;
+	int wideStart = part->jointWideStart;
+	const int* constraints = solver->partConstraints + part->constraintStart;
+	for ( int k = 0; k < part->constraintCount; ++k )
 	{
-		b3AvbdConstraint* constraint = solver->constraints + i;
+		b3AvbdConstraint* constraint = solver->constraints + constraints[k];
 		b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
 		b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
 		if ( constraint->joint != NULL )
@@ -3270,9 +3495,10 @@ void b3AvbdSolve( b3AvbdSolver* solver, b3StepContext* context )
 		}
 	}
 
-	for ( int i = 0; i < solver->groupCount; ++i )
+	const int* groups = solver->partGroups + part->groupStart;
+	for ( int k = 0; k < part->groupCount; ++k )
 	{
-		b3GroupFactor* factor = solver->groups[i].factor;
+		b3GroupFactor* factor = solver->groups[groups[k]].factor;
 		for ( int j = 0; factor != NULL && j < factor->constraintCount; ++j )
 		{
 			if ( solver->constraints[factor->constraints[j]].joint != NULL )
@@ -3280,30 +3506,30 @@ void b3AvbdSolve( b3AvbdSolver* solver, b3StepContext* context )
 				b3MarkDirty( factor, factor->slots + 3 * j );
 			}
 		}
+		b3UpdateGroupArms( solver, context, groups[k] );
 	}
-
-	b3UpdateGroupArms( solver, context );
-	b3RunGuestJoints( solver, context, true, true );
+	b3RunGuestJoints( solver, context, part, true, true );
 
 	// Start from the velocity the previous impulses would give
 	if ( context->enableWarmStarting )
 	{
-		b3GuessVelocities( solver, context );
+		b3GuessVelocities( solver, context, part );
 	}
 
-	b3AvbdIterate( solver, context, B3_AVBD_ITERATIONS, b3_avbdSolvePass );
-	b3StoreRowImpulses( solver );
-	b3CheckJointThresholds( solver, context );
+	b3AvbdIterate( solver, context, part, B3_AVBD_ITERATIONS, b3_avbdSolvePass );
+	b3StoreRowImpulses( solver, part );
 }
 
-void b3AvbdRelax( b3AvbdSolver* solver, b3StepContext* context )
+void b3AvbdRelaxPart( b3AvbdSolver* solver, b3StepContext* context, int partIndex )
 {
+	const b3AvbdPart* part = solver->parts + partIndex;
 	b3BodyState* states = context->states;
 	b3BodyState dummyState = b3_identityBodyState;
 
-	for ( int i = 0; i < solver->constraintCount; ++i )
+	const int* constraints = solver->partConstraints + part->constraintStart;
+	for ( int k = 0; k < part->constraintCount; ++k )
 	{
-		b3AvbdConstraint* constraint = solver->constraints + i;
+		b3AvbdConstraint* constraint = solver->constraints + constraints[k];
 		b3AvbdWide* wides = solver->wides + constraint->wideStart;
 		b3BodyState* stateA = constraint->indexA == B3_NULL_INDEX ? &dummyState : states + constraint->indexA;
 		b3BodyState* stateB = constraint->indexB == B3_NULL_INDEX ? &dummyState : states + constraint->indexB;
@@ -3319,14 +3545,14 @@ void b3AvbdRelax( b3AvbdSolver* solver, b3StepContext* context )
 		}
 	}
 
-	b3AvbdIterate( solver, context, B3_AVBD_RELAX_ITERATIONS, b3_avbdRelaxPass );
+	b3AvbdIterate( solver, context, part, B3_AVBD_RELAX_ITERATIONS, b3_avbdRelaxPass );
 
-	b3StoreRowImpulses( solver );
+	b3StoreRowImpulses( solver, part );
 
 	// Totals over the step, for events and force queries
-	for ( int i = 0; i < solver->constraintCount; ++i )
+	for ( int k = 0; k < part->constraintCount; ++k )
 	{
-		const b3AvbdConstraint* constraint = solver->constraints + i;
+		const b3AvbdConstraint* constraint = solver->constraints + constraints[k];
 		b3ManifoldConstraint* m = constraint->manifold;
 		if ( m == NULL )
 		{
@@ -3425,7 +3651,10 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 	// would flip between bouncing fully and not at all.
 	for ( int pass = 0; pass <= context->world->restitutionIterations; ++pass )
 	{
-		b3AvbdIterate( solver, context, 1, b3_avbdRestitutionPass );
+		for ( int p = 0; p < solver->partCount; ++p )
+		{
+			b3AvbdIterate( solver, context, solver->parts + p, 1, b3_avbdRestitutionPass );
+		}
 		for ( int i = 0; i < solver->constraintCount; ++i )
 		{
 			const b3AvbdConstraint* constraint = solver->constraints + i;
@@ -3441,7 +3670,10 @@ static void b3AvbdApplyRestitution( b3AvbdSolver* solver, b3StepContext* context
 			}
 		}
 	}
-	b3AvbdIterate( solver, context, 1, b3_avbdRestitutionPass );
+	for ( int p = 0; p < solver->partCount; ++p )
+	{
+		b3AvbdIterate( solver, context, solver->parts + p, 1, b3_avbdRestitutionPass );
+	}
 
 	for ( int i = 0; i < solver->constraintCount; ++i )
 	{
@@ -3475,4 +3707,5 @@ void b3AvbdFinish( b3AvbdSolver* solver, b3StepContext* context )
 			b3Free( factor, factor->byteCount );
 		}
 	}
+	b3Free( solver->partMemory, solver->partByteCount );
 }
